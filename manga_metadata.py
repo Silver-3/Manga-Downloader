@@ -110,6 +110,9 @@ META: dict[str, dict] = {
     "asurascans.com": {"status": "working", "description_selector": "#description-text"},
     # SPA: the whole series is embedded as `window.mangaPage = {"mangaPage": {...}}`. Its "Show more"
     # style buttons are router links that open /recommendations, so nothing is clicked here.
+    # the series page only shows a "Read full synopsis +" link; the text itself is in a modal
+    # (the site's own synopsis is cut short with "...", that is all it has)
+    "bato1.co.uk": {"status": "working", "description_selector": "#synopsisModal p.text-muted"},
     "atsu.moe": {"status": "working", "no_expand": True, "page_json": "mangaPage"},
 }
 DEFAULT_META: dict = {"status": "guess"}
@@ -212,7 +215,8 @@ def split_names(items: list[str]) -> list[str]:
     out: list[str] = []
     for it in items or []:
         out += [p for p in re.split(r"\s*[,;/&]\s*|\s+and\s+", it) if p.strip()]
-    return clean_list(out)
+    # placeholders some sites print when the author is not known
+    return [n for n in clean_list(out) if n.lower() not in {"unknown", "n/a", "none", "-", "updating"}]
 
 
 # ---- MangaDex (official API) ------------------------------------------------
