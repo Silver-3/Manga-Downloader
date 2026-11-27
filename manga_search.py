@@ -218,9 +218,9 @@ SEARCH: dict[str, dict] = {
                                                   "skip_marker": 'a[class*="ChapterList-module_separator"]',
                                                   "skip_count": 2,
                                                   "href_from": ("/comments/", "/viewer/")}},
-    "mgeko.cc": {"status": "guess", "host": "www.mgeko.cc", "search": ["/search/?search={q}"],
+    "mgeko.cc": {"status": "working", "host": "www.mgeko.cc", "search": ["/search/?search={q}"],
                  "chapters_url": (r"/?$", "/all-chapters/")},
-    "weebcentral.com": {"status": "guess", "search": ["/search?text={q}"],
+    "weebcentral.com": {"status": "working", "search": ["/search?text={q}"],
                         "chapters_url": (r"^(https?://[^/]+/series/[^/]+)/.*$", r"\1/full-chapter-list")},
     "zazamanga.com": {"status": "guess", "host": "www.zazamanga.com", **_MADARA},
 }
