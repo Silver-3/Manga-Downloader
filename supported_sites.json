@@ -96,7 +96,7 @@
       "mode": "browser",
       "status": {
         "download": "working",
-        "search": "guess"
+        "search": "working"
       },
       "example": "https://mangacherri.com/read/48356",
       "notes": ""
@@ -106,7 +106,7 @@
       "mode": "api",
       "status": {
         "download": "working",
-        "search": "guess"
+        "search": "working"
       },
       "example": "https://mangadex.org/chapter/ae0267af-0785-466b-bb80-fddf2b44abec",
       "notes": "official API, no browser"

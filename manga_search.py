@@ -128,7 +128,7 @@ _MADARA = {
 # ---- per-site search configs (add / fix sites here) -------------------------
 # Everything except status is a best guess until the site has been run once.
 SEARCH: dict[str, dict] = {
-    "mangadex.org": {"handler": "mangadex", "status": "guess"},
+    "mangadex.org": {"handler": "mangadex", "status": "working"},
     "asurascans.com": {"status": "working", "search": ["/browse/comics?search={q}"]},
     # the series page only renders ~9 rows of a virtual list (and embeds 20 chapters); the full
     # list comes from this JSON endpoint ({id} = last part of the series URL)
@@ -167,7 +167,9 @@ SEARCH: dict[str, dict] = {
                       "next_selector": 'button:has-text("Next")',
                       "page_size": {"selector": 'select[title="Per page"]', "value": "20"},
                       "page_delay": 700},
-    "mangacherri.com": {"status": "guess", "search": ["/search?q={q}", "/search?keyword={q}"]},
+    "mangacherri.com": {"status": "working", "search": ["/search?q={q}"],
+                        "chapter_selector": "a.cherri-chapter-row",   # not the "You may also love" cards
+                        "number_from": "text"},                        # hrefs are /read/<id>, not numbers
     "mangadot.net": {"status": "guess", "search": ["/search?q={q}", "/search?keyword={q}"]},
     "mangafire.to": {"status": "guess", "search": ["/filter?keyword={q}"]},
     "mangago.me": {"status": "guess", "host": "www.mangago.me",
@@ -225,6 +227,10 @@ JS_CHAPTER_LINKS = r"""
       for (let i = 0; i < 4 && p; i++, p = p.parentElement) anc.push(p);
       return {href: a.href, text: (a.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 120),
               title: (a.getAttribute('title') || a.getAttribute('aria-label') || '').trim().slice(0, 80),
+              // text nodes joined with spaces: "<span>05</span><strong>Chapter 19</strong>" -> "05 Chapter 19"
+              text2: (() => { const w = document.createTreeWalker(a, NodeFilter.SHOW_TEXT); const t = [];
+                              while (w.nextNode()) t.push(w.currentNode.nodeValue); 
+                              return t.join(' ').replace(/\\s+/g, ' ').trim().slice(0, 120); })(),
               sig: anc.slice(1).map(nm).join(' < ')};
     });
 }
@@ -431,6 +437,8 @@ def parse_chapters(raw: list[dict], cfg: dict) -> tuple[list[Chapter], list[str]
         num, span = chapter_number(r["href"], r["text"], cfg)
         if num is None and r.get("title"):       # icon-only links: number lives in title="Read Ch. 58"
             num, span = chapter_number(r["href"], r["title"], cfg)
+        if num is None and r.get("text2") and r["text2"] != r["text"]:   # text nodes run together
+            num, span = chapter_number(r["href"], r["text2"], cfg)
         if num is not None:
             groups[r["sig"]].append((num, r, span))
     notes = []
