@@ -35,6 +35,11 @@ OPTIONS
                         same as manga_search.py
     --debug             write debug/debug_meta_<domain>.txt (+ .png/.html of the series page)
 
+WHICH SEARCH RESULT
+    The best-scoring result is read. When several results score the same (a duplicate listing next to the real
+    page), up to 3 are read and the one with the most info (description, genres, author, year, ...) is used;
+    with --debug the debug file lists each one ("tied result ... richness N").
+
 SITES
     mangadex.org    official API: tags (all of them: genre, theme, format), description, authors
     everything else the series page is read with generic logic: JSON-LD / og: tags, "Genres:" style
@@ -63,7 +68,10 @@ SITE CONFIG KEYS (META dict below; all optional)
                          that only keep it in embedded app data
     type_url_regex       regex run on the series URL when the page shows no type (group 1 = the type, e.g.
                          r"-(manhwa|manhua|webtoon)/?$"); manhwa / manhua / webtoon add "Long Strip"
+    genre_class_prefix   add the genres found as CSS classes with this prefix on the first element that has them
+                         (WordPress posts: "wp-manga-genre-"; "wp-manga-genre-martial-arts" -> "Martial Arts"). Joined to genre_selector's.
     no_artist            True = the site has no artist field; drop whatever the generic reader guessed
+    no_author / no_year  same for the author / year (e.g. a "Release" year that is the upload year)
     page_json            name of a window.<name> object holding the series data (read instead of the
                          HTML; fields: title, synopsis, genres[{name}], authors[{name,type}], status,
                          type, released)
@@ -93,6 +101,10 @@ from manga_dl import DEBUG_DIR, MD_API, _api_json, site_tag, supported_sites
 # ---- tunables ---------------------------------------------------------------
 MIN_SCORE = 0.75        # the matched title must score at least this against the name
 MAX_GENRES = 25
+# search results whose title score is within TIE_MARGIN of the best count as the same title; up to MAX_TIED of
+# them are read and the one with the most info wins
+TIE_MARGIN = 0.005
+MAX_TIED = 3
 # A "Type" shown on the series page (Type: Manhwa) that means vertical-scroll reading: "Long Strip"
 # is added to the genres, which makes manga_dl.py write the webtoon reading direction.
 LONG_STRIP_TYPES = {"manhwa", "manhua", "webtoon"}
@@ -115,7 +127,21 @@ _MADARA = {
 META: dict[str, dict] = {
     # official API
     "mangadex.org": {"handler": "mangadex", "status": "working"},
-    "zazamanga.com": {"status": "guess", **_MADARA},
+    # Madara-like, but: the title is h1.post-title, genres are the .tags links under it. NOT the
+    # wp-manga-genre-* classes of the post wrapper: they are the same on every series (action, adventure, drama,
+    # fantasy, manhwa, seinen), so they added Drama / Manhwa / Seinen to a manhua. The "Release" year is in .summary-content-release and the
+    # page has no author (the generic reader took the site name "ZazaManga"). The synopsis is wrapped in
+    # generated "About X" / "Highlights of X" paragraphs (stripped in clean_description) and ends with a "---"
+    # link list (also stripped). The search lists a duplicate / broken copy of some series ("eleceedd", 3
+    # genres, year 2026) next to the real page ("eleceed", 2018): browser_site prefers the result whose URL
+    # slug is the title (…/eleceed), else the richer page.
+    "zazamanga.com": {
+        **_MADARA, "status": "working", "no_expand": True,
+        "title_selector": "h1.post-title",
+        "genre_selector": ".post-content .tags a[href*='manga-genre']",
+        "year_selector": ".summary-content-release a",
+        "no_author": True,
+    },
     # JSON-LD / og:description are cut off ("No,..."), the full text is in
     # #description-text (it is only visually clamped until "Show more" is clicked)
     "asurascans.com": {"status": "working", "description_selector": "#description-text"},
@@ -280,6 +306,11 @@ class Meta:
     def usable(self) -> bool:
         return bool(self.name and (self.genres or self.description) and not self.error)
 
+    def richness(self) -> int:
+        """How much the page told us (used to pick between search results that score the same)."""
+        return (3 * bool(len(self.description) >= 40) + len(self.genres) + 2 * bool(self.authors)
+                + bool(self.artists) + bool(self.year) + bool(self.status) + bool(self.type))
+
 
 class MDbg:
     """Debug notes for one site; written to debug/debug_meta_<tag>.txt when --debug is on."""
@@ -324,6 +355,13 @@ def clean_description(text: str, markdown: bool = False) -> str:
     # mgeko.cc: "X is a Manga/Manhwa/Manhua in english language, ... fastest updating comic site. The Summary is"
     text = re.sub(r"^\s*[^\n]{0,200}?\bis a Manga/Manhwa/Manhua in english language\b.*?\bThe Summary is\s*", "", text,
                   count=1, flags=re.I | re.S)
+    # zazamanga.com: generated "About X / ... / Highlights of X" paragraphs come before the real synopsis
+    text = re.sub(r"^\s*About [^\n]{1,100}\n.{0,1500}?\n\s*Highlights of [^\n]{1,100}\n+", "", text,
+                  count=1, flags=re.I | re.S)
+    # a trailing "---" line followed only by "- ..." bullet lines is a link list (official translations, ...)
+    text = re.sub(r"\n\s*-{3,}[ \t]*\n(?:[ \t]*[-•*] [^\n]*(?:\n|$))+\s*$", "", text)
+    # an "Associated Names" / "Alternative Names" block on its own line after the synopsis (zazamanga.com)
+    text = re.split(r"\n\s*(?:associated|alternative|alternate|other) names?\s*:?\s*\n", text, maxsplit=1, flags=re.I)[0]
     text = re.sub(r"^\s*(?:synopsis|description|summary|plot|overview)\s*[:\-]?\s*\n?", "", text, flags=re.I)
     text = re.sub(r"\s*(?:\.\.\.|…)?\s*(?:read|show|view|see)\s+(?:more|less)\s*$", "", text, flags=re.I)
     text = "\n".join(line.strip() for line in text.split("\n"))
@@ -574,6 +612,17 @@ JS_META = r"""
   if (!g.length) { g = labelLinks(/^(genres?|tags?|categories|category)\s*[:：]?$/i); if (g.length) out.how.genres = 'label links'; }
   if (!g.length) { g = groupLinks(/(genres?|tags?|categor(?:y|ies))(?:[\/=_-]|$)/i); if (g.length) out.how.genres = 'genre links'; }
   if (!g.length) { const tx = labelText(/^(genres?|tags?|categories)\s*[:：]?$/i); if (tx) { g = tx.split(/\s*[,/|•·]\s*/); out.how.genres = 'label text'; } }
+  // genres that exist only as CSS classes of the post wrapper (WordPress: wp-manga-genre-seinen)
+  if (cfg.genre_class_prefix) {
+    const pre = cfg.genre_class_prefix;
+    const el = document.querySelector('[class*="' + pre + '"]');
+    if (el) {
+      const small = ['of', 'the', 'and', 'a', 'in'];
+      const extra = [...el.classList].filter(c => c.startsWith(pre)).map(c => c.slice(pre.length)
+        .split('-').filter(Boolean).map(w => small.includes(w) ? w : w[0].toUpperCase() + w.slice(1)).join(' '));
+      if (extra.length) { g = g.concat(extra); out.how.genres = (out.how.genres || '') + ' + classes'; }
+    }
+  }
   out.genres = g;
 
   // people, status, year
@@ -634,7 +683,7 @@ def page_meta(sctx, domain: str, url: str, cfg: dict, args, dbg: MDbg) -> Meta:
         if not raw:
             raw = ev(page, JS_META, {k: cfg.get(k) for k in (
             "title_selector", "description_selector", "genre_selector", "author_selector",
-                "artist_selector", "status_selector", "year_selector", "type_selector", "description_exact")})
+                "artist_selector", "status_selector", "year_selector", "type_selector", "description_exact", "genre_class_prefix")})
         if cfg.get("year_regex") and not re.search(r"\b(19|20)\d{2}\b", raw.get("year") or ""):
             m = re.search(cfg["year_regex"], page.content())
             if m:
@@ -647,6 +696,10 @@ def page_meta(sctx, domain: str, url: str, cfg: dict, args, dbg: MDbg) -> Meta:
                 raw.setdefault("how", {})["type"] = "type_url_regex"
         if cfg.get("no_artist"):                              # site has no artist field: ignore the generic guess
             raw["artists"] = []
+        if cfg.get("no_author"):                              # site shows no author (a guess would be the site name)
+            raw["authors"] = []
+        if cfg.get("no_year"):                                # the shown year is the upload year, not the series'
+            raw["year"] = ""
         dbg.log(f"series page: {page.url}  (clicked {clicks} 'more' button(s))")
         for k in ("title", "description", "genres", "authors", "artists", "status", "year", "type"):
             v = raw.get(k)
@@ -657,6 +710,13 @@ def page_meta(sctx, domain: str, url: str, cfg: dict, args, dbg: MDbg) -> Meta:
     m = parse_page_meta(raw, "")
     m.url = url
     return m
+
+
+def _slug_is_title(url: str, title: str) -> bool:
+    """True when the last path segment of `url` is exactly the title as a slug (…/eleceed for "Eleceed")."""
+    seg = urlparse(url).path.rstrip("/").rsplit("/", 1)[-1].lower().split(".")[0]
+    slug = re.sub(r"[^a-z0-9]+", "-", (title or "").lower()).strip("-")
+    return bool(slug) and seg == slug
 
 
 def browser_site(sctx, domain: str, query: str, url: str | None, cfg: dict, args, dbg: MDbg) -> Meta:
@@ -670,8 +730,35 @@ def browser_site(sctx, domain: str, query: str, url: str | None, cfg: dict, args
             raise RuntimeError(res.error)
         if not res.series:
             return Meta(site=domain)
-        url, score, title = res.series[0].url, res.series[0].score, res.series[0].title
+        for x in res.series[:8]:
+            dbg.log(f"search result {x.title!r} ({x.score:.2f}) {x.url}")
+        top = max(x.score for x in res.series)
+        # several results with the same title score (a duplicate / broken listing next to the real page, as
+        # zazamanga.com's "eleceedd" next to "eleceed"): read each and keep the one with the most info
+        tied = [x for x in res.series if x.score >= top - TIE_MARGIN][:MAX_TIED]
+        first = tied[0]
+        url, score, title = first.url, first.score, first.title
         dbg.log(f"search matched {title!r} ({score:.2f}) {url}")
+        if len(tied) > 1:
+            exact = [x for x in tied if _slug_is_title(x.url, x.title)]
+            if len(exact) == 1:                       # …/eleceed, not …/eleceedd
+                url, score, title = exact[0].url, exact[0].score, exact[0].title
+                dbg.log(f"  {len(tied)} results tie; using {url} (its URL slug is the title)")
+                tied = []
+        if len(tied) > 1:
+            quiet = MDbg(False, dbg.tag)
+            best_r = -1
+            for x in tied:
+                try:
+                    mx = page_meta(sctx, domain, x.url, cfg, args, quiet)
+                except Exception as e:
+                    dbg.log(f"  tied result {x.url}: failed ({e})")
+                    continue
+                r = mx.richness()
+                dbg.log(f"  tied result {x.title!r} ({x.score:.2f}) {x.url}: richness {r}")
+                if r > best_r:
+                    best_r, url, score, title = r, x.url, x.score, x.title
+            dbg.log(f"  using {url}")
     m = page_meta(sctx, domain, url, cfg, args, dbg)
     m.site, m.score = domain, round(score, 3)
     m.name = m.name or clean_name(title)
