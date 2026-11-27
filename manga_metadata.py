@@ -145,7 +145,6 @@ META: dict[str, dict] = {
     },
     # same engine as fanfox.net (identical class names): the visible synopsis is cut off with "...",
     # the hidden .fullcontent has the whole text. The "Webtoons" genre also adds Long Strip.
-    # Built from debug_meta_mangahere_cc.html, not re-run yet.
     "mangahere.cc": {
         "status": "working", "no_expand": True,
         "title_selector": ".detail-info-right-title-font",
@@ -195,6 +194,12 @@ META: dict[str, dict] = {
         "status": "working", "no_expand": True,
         "description_selector": ".manga_summary",
         "genre_selector": ".manga_right a[href*='/genre/']",
+    },
+    # the info table has one "Author(s) / Artist(s):" row (<a class="author"> links, not told apart), so they
+    # are all read as authors. Scoped to .authors: the "More from author / artist" sidebar has author links too.
+    "mangakatana.com": {
+        "status": "working", "no_expand": True,
+        "author_selector": ".d-cell-small.value.authors a.author",
     },
     # mobile copy of fanfox.net, never looked up (see also manga_search.py)
     "m.fanfox.net": {"status": "guess", "mirror_of": "fanfox.net"},
