@@ -195,7 +195,7 @@ SEARCH: dict[str, dict] = {
                    "number_from": "text"},            # hrefs hold a chapter ID, not the number
     "mangahere.cc": {"status": "working", "host": "www.mangahere.cc",
                      "search": ["/search?title={q}"], "chapter_selector": "#chapterlist a"},
-    "mangakatana.com": {"status": "guess", "search": ["/?search={q}&search_by=book_name"],
+    "mangakatana.com": {"status": "working", "search": ["/?search={q}&search_by=book_name"],
                         "chapter_selector": "div.chapters a"},   # may redirect straight to the series
     "mangaplus.shueisha.co.jp": {"status": "guess", "search": ["/search_result?keyword={q}"],
                                  "bare_numbers": True},
