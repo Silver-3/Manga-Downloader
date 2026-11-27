@@ -5,7 +5,7 @@ A manga downloader made using python and indexes 15+ sites
 
 # Sites progress
 
-## Downloader (19/19)
+## Downloader (20/20)
 - asurascans.com: working
 - atsu.moe: working
 - bato1.co.uk: working
@@ -23,10 +23,11 @@ A manga downloader made using python and indexes 15+ sites
 - mangakatana.com: working
 - mangaplus.shueisha.co.jp: working
 - mgeko.cc: working
+- toonkotsu.com: working
 - weebcenteral.com: working
 - zazamanga.com: working
 
-## Searcher (18/18)
+## Searcher (19/19)
 - asurascans.com: working
 - atsu.moe: working
 - bato1.co.uk: working
@@ -43,5 +44,6 @@ A manga downloader made using python and indexes 15+ sites
 - mangakatana.com: working
 - mangaplus.shueisha.co.jp: working
 - mgeko.cc: working
+- toonkotsu.com: working
 - weebcenteral.com: working
 - zazamanga.com: working

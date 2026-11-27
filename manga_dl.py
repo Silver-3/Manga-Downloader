@@ -181,6 +181,21 @@ SITES = {
         # title looks like "<name> · Ch.1"
         "selector": "img.rpage-page__img",
     },
+    "toonkotsu.com": {
+        # Configured from a debug file. Cloudflare: run once with --headed --profile cf_profile.
+        # Paged reader (div.reader-paged): only ~3 pages exist in the DOM at a time, as blob: images
+        # (alt="Page N"), so scrolling finds nothing; ArrowRight flips a page. The pill "1 / 13"
+        # gives the real page count and position (NOT "Ch. 1.1 / 29", which is the chapter count).
+        "title_strip": [r"\s*[-|–—·]\s*Read Manga Online.*$", r"\s*[-|–—·]\s*Toon\s*Kotsu.*$"],
+        "selector": ".reader-page-box img",
+        "dismiss": [".reader-intro button.ok"],      # "The reader's controls" tip
+        "page_pos_js": "() => { const m = ((document.querySelector('.reader-pill strong') || {}).textContent"
+                       " || '').match(/(\\d+)\\s*\\/\\s*(\\d+)/); return m ? [+m[1], +m[2]] : null; }",
+        "expected_js": "() => { const m = ((document.querySelector('.reader-pill strong') || {}).textContent"
+                       " || '').match(/\\/\\s*(\\d+)/); return m ? +m[1] : null; }",
+        "next_key": "ArrowRight",        # data-direction="ltr" in the debug file; use ArrowLeft if rtl
+        "default_profile": "cf_profile", # reuse the solved Cloudflare session without --profile
+    },
     "zazamanga.com": {
         "selector": "img.wp-manga-chapter-img",   # includes the thin sliced pages
         "eager": True,
@@ -292,6 +307,9 @@ SITE_INFO = {
                  "example": "https://comix.to/title/l9vj2-the-demon-king-overrun-by-heroes/6024431-chapter-1"},
     "zazamanga.com": {"status": "working",
                       "example": "https://www.zazamanga.com/manga/after-ten-millennia-in-hell/chapter-1"},
+    "toonkotsu.com": {"status": "working",
+                      "notes": "Cloudflare; uses cf_profile by default (first time: add --headed to solve the check). Paged reader: pages flipped with ArrowRight",
+                      "example": "https://toonkotsu.com/title/fbyayo-tensei-shitara-sainou-ga-atta-ken-isekai-itte-mo-doryoku-suru/1842221-chapter-1-1/1"},
     "mangaball.com": {"status": "working",
                       "example": "https://mangaball.com/chapter-detail/6b09110ece5f5d78ec6d36cc"},
     "mangahere.cc": {"status": "working", "notes": "one page per URL",
@@ -752,6 +770,8 @@ def download_chapter(url: str, out_dir: str | Path = ".", headed: bool = False,
     cfg = site_config(url)
     if cfg.get("handler"):                 # API-based site: no browser needed
         return HANDLERS[cfg["handler"]](url, out_dir, debug=debug)
+    if not profile and cfg.get("default_profile"):   # per-site default (e.g. Cloudflare session)
+        profile = cfg["default_profile"]
     url = apply_site_query(url, cfg)
     selector = cfg.get("selector")  # optional CSS selector limiting which images count
     min_side = 0 if selector else MIN_SIDE
@@ -890,7 +910,16 @@ def download_chapter(url: str, out_dir: str | Path = ".", headed: bool = False,
                 if eager and expected and len(pages) >= expected:
                     break          # every page <img> was in the DOM and is now collected
                 close_popups()
-                state = page.evaluate(JS_SWIPER_NEXT)      # paged reader: flip a slide
+                if cfg.get("next_key"):                    # key-flipped reader (toonkotsu)
+                    pos = page.evaluate(cfg["page_pos_js"]) if cfg.get("page_pos_js") else None
+                    last = bool(pos and pos[0] >= pos[1])
+                    if not last:                           # never flip past the last page: that
+                        page.keyboard.press(cfg["next_key"])   # would open the next chapter
+                    state = {"atBottom": last, "top": pos[0] if pos else steps, "height": pos[1] if pos else 0}
+                    wait_js = JS_VIEWPORT_LOADED
+                    time.sleep(0.3)
+                else:
+                    state = page.evaluate(JS_SWIPER_NEXT)  # paged reader: flip a slide
                 if state is None:                          # strip reader: scroll instead
                     state = page.evaluate(JS_SCROLL, SCROLL_FRACTION)
                     wait_js = JS_VIEWPORT_LOADED

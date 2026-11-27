@@ -168,6 +168,21 @@ SEARCH: dict[str, dict] = {
                  "challenge_selector": "div.wafcap",
                  "launch": True, "profile": "~/cf_chrome",      # run in a self-launched system Chromium
                  "latest": {"card": ".lrow", "chapter": ".lrow__ch"}},   # "CH.58" on each result card
+    # toonkotsu.com: GUESS. Cloudflare-protected; URLs look like comix.to / mangafire.to, so it is
+    # launched in the system Chromium (profile ~/cf_chrome) like comix.to. Chapter list is generic
+    # until a --debug run shows the real selectors (then set chapter_selector / next_selector).
+    # Series page lists every scanlation version of a chapter (one row each, ~100 rows/page, 9 pages
+    # for Berserk). Rows are <div.chapter-row> with an overlay <a>; the pager has numbered buttons
+    # only (no Next), so num_selector does the paging. First version of a chapter is kept.
+    "toonkotsu.com": {"status": "working",
+                      "search": ["/manga/browse?title={q}&sort=relevance"],
+                      "chapter_selector": ".chapter-row > a",
+                      "next_selector": 'nav.pagination button[aria-label="Next page"]',   # absent on purpose -> falls to num_selector
+                      "num_selector": "nav.pagination button",
+                      "total_regex": r"Chapters \((\d+)\)",
+                      "number_from": "text",
+                      "page_delay": 600,
+                      "launch": True, "profile": "~/cf_chrome"},
     "fanfox.net": {"status": "working", "search": ["/search?title={q}"],
                    "chapter_selector": "#chapterlist a"},
     # series page = Next.js; the chapter list is paged (5/page) and rows are only labelled via the

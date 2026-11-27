@@ -76,7 +76,7 @@
       "mode": "paged",
       "status": {
         "download": "working",
-        "search": "ignore"
+        "search": "guess"
       },
       "example": "https://m.fanfox.net/manga/regression_of_the_third_prince/c001/1.html",
       "notes": "one page per URL"
@@ -89,7 +89,7 @@
         "search": "working"
       },
       "example": "https://mangaball.com/chapter-detail/6b09110ece5f5d78ec6d36cc",
-      "notes": "chapter list is paged; search reads it at 20/page"
+      "notes": ""
     },
     {
       "domain": "mangacherri.com",
@@ -129,14 +129,14 @@
         "search": "working"
       },
       "example": "https://mangafire.to/title/xjl3-seraph-of-the-end/chapter/7556773",
-      "notes": "chapter list is paged (20/page); search reads every page"
+      "notes": ""
     },
     {
       "domain": "mangago.me",
       "mode": "paged",
       "status": {
         "download": "working",
-        "search": "working"
+        "search": "guess"
       },
       "example": "https://www.mangago.me/read-manga/the_hunter_s_gonna_lay_low/uu/br_chapter-262519/pg-1/",
       "notes": "one page per URL (pg-N); count from total_pages"
@@ -146,7 +146,7 @@
       "mode": "paged",
       "status": {
         "download": "working",
-        "search": "working"
+        "search": "guess"
       },
       "example": "https://www.mangahere.cc/manga/zeikin_de_katta_hon/c001/1.html",
       "notes": "one page per URL"
@@ -156,7 +156,7 @@
       "mode": "browser",
       "status": {
         "download": "working",
-        "search": "working"
+        "search": "guess"
       },
       "example": "https://mangakatana.com/manga/three-sisters-in-love-with-you.27495/c1",
       "notes": ""
@@ -180,6 +180,16 @@
       },
       "example": "https://www.mgeko.cc/reader/en/bg73-the-demon-king-overrun-by-heroes-chapter-1-eng-li/",
       "notes": ""
+    },
+    {
+      "domain": "toonkotsu.com",
+      "mode": "browser",
+      "status": {
+        "download": "working",
+        "search": "working"
+      },
+      "example": "https://toonkotsu.com/title/fbyayo-tensei-shitara-sainou-ga-atta-ken-isekai-itte-mo-doryoku-suru/1842221-chapter-1-1/1",
+      "notes": "Cloudflare; uses cf_profile by default (first time: add --headed to solve the check). Paged reader: pages flipped with ArrowRight"
     },
     {
       "domain": "weebcentral.com",
