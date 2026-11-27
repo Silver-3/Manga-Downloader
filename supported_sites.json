@@ -204,7 +204,7 @@
       "status": {
         "download": "working",
         "search": "working",
-        "metadata": "guess"
+        "metadata": "working"
       },
       "example": "https://toonkotsu.com/title/fbyayo-tensei-shitara-sainou-ga-atta-ken-isekai-itte-mo-doryoku-suru/1842221-chapter-1-1/1",
       "notes": "Cloudflare; uses cf_profile by default (first time: add --headed to solve the check). Paged reader: pages flipped with ArrowRight"

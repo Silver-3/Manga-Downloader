@@ -235,6 +235,15 @@ META: dict[str, dict] = {
         "type_url_regex": r"-(manhwa|manhua|webtoon)/?$",
         "no_artist": True,
     },
+    # the generic reader found name, genres (the site's "genres" row is its whole tag list), description and
+    # authors, but no status / year / type: they are the links of the "properties" line under the title
+    # (Manhwa / completed / 2018 / shounen). Authors and artists share one "Authors" row (not told apart).
+    "toonkotsu.com": {
+        "status": "working", "no_expand": True,
+        "status_selector": "div.properties a[href*='status=']",
+        "year_selector": "div.properties a[href^='/year/']",
+        "type_selector": "div.properties a[href*='lang=']",
+    },
     # mobile copy of fanfox.net, never looked up (see also manga_search.py)
     "m.fanfox.net": {"status": "guess", "mirror_of": "fanfox.net"},
     "atsu.moe": {"status": "working", "no_expand": True, "page_json": "mangaPage"},
