@@ -141,6 +141,9 @@ META: dict[str, dict] = {
         "author_selector": ".detail-info-right-say a",
         "status_selector": ".detail-info-right-title-tip",
     },
+    # no selectors needed: title, genres (JSON-LD, incl. the "Webtoon" tag that adds Long Strip), authors
+    # and description are all read from the page's JSON-LD / meta tags
+    "mangaball.com": {"status": "working"},
     # mobile copy of fanfox.net, never looked up (see also manga_search.py)
     "m.fanfox.net": {"status": "guess", "mirror_of": "fanfox.net"},
     "atsu.moe": {"status": "working", "no_expand": True, "page_json": "mangaPage"},
