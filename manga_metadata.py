@@ -54,11 +54,16 @@ SITE CONFIG KEYS (META dict below; all optional)
     description_selector CSS selector of the synopsis (innerText is used, so paragraphs stay)
     genre_selector       CSS selector of the genre/tag <a> elements (one per genre)
     author_selector / artist_selector / status_selector / year_selector / type_selector
+    description_exact    True = description_selector is the whole synopsis: never "complete" it from a bigger element when
+                         it ends in "..." / "…" (a real trailing "…" made the reader grab the comments too)
     expand               list of CSS selectors to click first ("Read more" buttons)
     series_wait          CSS selector to wait for on the series page (JS-rendered sites)
     no_expand            True = never click "more" buttons (they navigate away on some sites)
     year_regex           regex run on the page's HTML when no year was found (group 1 = the year), for sites
                          that only keep it in embedded app data
+    type_url_regex       regex run on the series URL when the page shows no type (group 1 = the type, e.g.
+                         r"-(manhwa|manhua|webtoon)/?$"); manhwa / manhua / webtoon add "Long Strip"
+    no_artist            True = the site has no artist field; drop whatever the generic reader guessed
     page_json            name of a window.<name> object holding the series data (read instead of the
                          HTML; fields: title, synopsis, genres[{name}], authors[{name,type}], status,
                          type, released)
@@ -92,7 +97,9 @@ MAX_GENRES = 25
 # is added to the genres, which makes manga_dl.py write the webtoon reading direction.
 LONG_STRIP_TYPES = {"manhwa", "manhua", "webtoon"}
 # A genre/tag with one of these names means the same ("Webtoons" on fanfox.net): "Long Strip" is added
-LONG_STRIP_GENRES = {"webtoon", "webtoons"}
+LONG_STRIP_GENRES = {"webtoon", "webtoons", "manhwa", "manhua"}
+# sites that print a placeholder instead of a credit (mgeko.cc: "Updating"): not a name
+PLACEHOLDER_NAMES = {"updating", "unknown", "n/a", "na", "none", "-", "?"}
 MD_RATINGS = ("safe", "suggestive", "erotica", "pornographic")   # MangaDex hides the last two by default
 
 # ---- per-site metadata configs (add / fix sites here) -----------------------
@@ -212,6 +219,22 @@ META: dict[str, dict] = {
         "description_selector": "[class*='TitleDetailHeader-module_overview_']",
         "author_selector": "[class*='TitleDetailHeader-module_author_']",
     },
+    # the generic reader took the <title> tag ("[Manga]: Manga Colorist Read"), the site's boilerplate meta
+    # description and, for Colorist, "LEGEND" as artist. The synopsis starts with a generated sentence
+    # ("X is a Manga/Manhwa/Manhua in english language ... The Summary is", stripped in clean_description).
+    # Genres are the "Categories" list (the long "Tags" list is not used). Authors are often the
+    # placeholder "Updating" (dropped). Most titles are manhwa but the page only says so for some (a
+    # "Manhwa" category or "Webtoon" tag), so the type is also taken from a "-manhwa" URL slug.
+    "mgeko.cc": {
+        "status": "working", "no_expand": True,
+        "title_selector": "h1.novel-title",
+        "description_selector": "#info p.description", "description_exact": True,
+        "genre_selector": ".categories a.property-item",
+        "author_selector": ".novel-info .author [itemprop='author']",
+        "status_selector": ".header-stats > span:last-child > strong",
+        "type_url_regex": r"-(manhwa|manhua|webtoon)/?$",
+        "no_artist": True,
+    },
     # mobile copy of fanfox.net, never looked up (see also manga_search.py)
     "m.fanfox.net": {"status": "guess", "mirror_of": "fanfox.net"},
     "atsu.moe": {"status": "working", "no_expand": True, "page_json": "mangaPage"},
@@ -289,6 +312,9 @@ def clean_description(text: str, markdown: bool = False) -> str:
     # "X is a Manga/Manhwa/Manhua in (English/Raw) language, ... written by ... This Comic is About"
     text = re.sub(r"^\s*[^\n]{0,200}?\bis a Manga/Manhwa/Manhua in \(English/Raw\) language\b.*?"
                   r"(?:This Comic is About|\n)\s*", "", text, count=1, flags=re.I | re.S)
+    # mgeko.cc: "X is a Manga/Manhwa/Manhua in english language, ... fastest updating comic site. The Summary is"
+    text = re.sub(r"^\s*[^\n]{0,200}?\bis a Manga/Manhwa/Manhua in english language\b.*?\bThe Summary is\s*", "", text,
+                  count=1, flags=re.I | re.S)
     text = re.sub(r"^\s*(?:synopsis|description|summary|plot|overview)\s*[:\-]?\s*\n?", "", text, flags=re.I)
     text = re.sub(r"\s*(?:\.\.\.|…)?\s*(?:read|show|view|see)\s+(?:more|less)\s*$", "", text, flags=re.I)
     text = "\n".join(line.strip() for line in text.split("\n"))
@@ -519,7 +545,7 @@ JS_META = r"""
   if (!d) { for (const n of ['og:description', 'description', 'twitter:description']) { d = meta(n); if (d) { out.how.description = n; break; } } }
   // a description cut off with "..." (json-ld / og: tags often are): look for the full text on the page,
   // i.e. the smallest element that starts with the same words and is longer
-  if (d && /(\.\.\.|…)\s*$/.test(d)) {
+  if (d && !cfg.description_exact && /(\.\.\.|…)\s*$/.test(d)) {
     const stem = clean(d).replace(/(\.\.\.|…)\s*$/, '').trim();
     const prefix = stem.slice(0, 40);
     let best = '', bestLen = 1e9;
@@ -576,8 +602,8 @@ def parse_page_meta(raw: dict, fallback_title: str) -> Meta:
     return Meta(name=clean_name(raw.get("title") or fallback_title), type=typ,
                 genres=genres,
                 description=clean_description(raw.get("description") or ""),
-                authors=split_names(raw.get("authors") or []),
-                artists=split_names(raw.get("artists") or []),
+                authors=[a for a in split_names(raw.get("authors") or []) if a.lower() not in PLACEHOLDER_NAMES],
+                artists=[a for a in split_names(raw.get("artists") or []) if a.lower() not in PLACEHOLDER_NAMES],
                 status=status.lower(), year=year)
 
 
@@ -599,12 +625,19 @@ def page_meta(sctx, domain: str, url: str, cfg: dict, args, dbg: MDbg) -> Meta:
         if not raw:
             raw = ev(page, JS_META, {k: cfg.get(k) for k in (
             "title_selector", "description_selector", "genre_selector", "author_selector",
-                "artist_selector", "status_selector", "year_selector", "type_selector")})
+                "artist_selector", "status_selector", "year_selector", "type_selector", "description_exact")})
         if cfg.get("year_regex") and not re.search(r"\b(19|20)\d{2}\b", raw.get("year") or ""):
             m = re.search(cfg["year_regex"], page.content())
             if m:
                 raw["year"] = m.group(1)
                 raw.setdefault("how", {})["year"] = "year_regex"
+        if cfg.get("type_url_regex") and not (raw.get("type") or "").strip():
+            mt = re.search(cfg["type_url_regex"], url)        # type only shown in the series URL (...-manhwa)
+            if mt:
+                raw["type"] = mt.group(1)
+                raw.setdefault("how", {})["type"] = "type_url_regex"
+        if cfg.get("no_artist"):                              # site has no artist field: ignore the generic guess
+            raw["artists"] = []
         dbg.log(f"series page: {page.url}  (clicked {clicks} 'more' button(s))")
         for k in ("title", "description", "genres", "authors", "artists", "status", "year", "type"):
             v = raw.get(k)
