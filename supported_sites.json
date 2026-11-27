@@ -146,7 +146,7 @@
       "mode": "paged",
       "status": {
         "download": "working",
-        "search": "guess"
+        "search": "working"
       },
       "example": "https://www.mangahere.cc/manga/zeikin_de_katta_hon/c001/1.html",
       "notes": "one page per URL"
