@@ -131,7 +131,8 @@ GENERIC_SEARCH = [
 _MADARA = {
     "search": ["/?s={q}&post_type=wp-manga"],
     "result_selector": ".c-tabs-item .post-title a",
-    "chapter_selector": "li.wp-manga-chapter a",
+    # zazamanga renders rows as <div class="wp-manga-chapter">, not <li> (older Madara themes use <li>)
+    "chapter_selector": ".wp-manga-chapter a",
 }
 
 # ---- per-site search configs (add / fix sites here) -------------------------
@@ -222,7 +223,7 @@ SEARCH: dict[str, dict] = {
                  "chapters_url": (r"/?$", "/all-chapters/")},
     "weebcentral.com": {"status": "working", "search": ["/search?text={q}"],
                         "chapters_url": (r"^(https?://[^/]+/series/[^/]+)/.*$", r"\1/full-chapter-list")},
-    "zazamanga.com": {"status": "guess", "host": "www.zazamanga.com", **_MADARA},
+    "zazamanga.com": {"status": "working", "host": "www.zazamanga.com", **_MADARA},
 }
 DEFAULT_CFG: dict = {"status": "guess"}
 
