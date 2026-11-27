@@ -180,7 +180,15 @@ SEARCH: dict[str, dict] = {
                      "chapter_selector": "a[data-row-link]",
                      "virtual_list": "[data-virtual-list]",   # only ~49 of 162 rows exist at once
                      "number_from": "text"},
-    "mangafire.to": {"status": "guess", "search": ["/filter?keyword={q}"]},
+    # chapter list is paged (20 rows/page, same nav.npager widget as comix.to); the rows are
+    # <a class="title-detail__row-link"> with the number in the text ("Ch. 142Itami is missing")
+    "mangafire.to": {"status": "working",
+                     "search": ["/browse?keyword={q}&sort=relevance%3Adesc"],
+                     "chapter_selector": "a.title-detail__row-link",
+                     "next_selector": 'button[aria-label="Next page"]',
+                     "num_selector": "nav.npager button.npager__num",   # fallback if Next disappears
+                     "page_delay": 600,
+                     "number_from": "text2"},     # "Ch. 21" runs into the title: "Ch. 2170 ..."
     "mangago.me": {"status": "guess", "host": "www.mangago.me",
                    "search": ["/r/l_search/?name={q}"],
                    "chapter_selector": "#chapter_table a",
@@ -241,7 +249,7 @@ JS_CHAPTER_LINKS = r"""
               title: (a.getAttribute('title') || a.getAttribute('aria-label') || '').trim().slice(0, 80),
               // text nodes joined with spaces: "<span>05</span><strong>Chapter 19</strong>" -> "05 Chapter 19"
               text2: (() => { const w = document.createTreeWalker(a, NodeFilter.SHOW_TEXT); const t = [];
-                              while (w.nextNode()) t.push(w.currentNode.nodeValue); 
+                              while (w.nextNode()) t.push(w.currentNode.nodeValue);
                               return t.join(' ').replace(/\\s+/g, ' ').trim().slice(0, 120); })(),
               sig: anc.slice(1).map(nm).join(' < ')};
     });
@@ -445,8 +453,13 @@ def chapter_number(href: str, text: str, cfg: dict) -> tuple[str | None, tuple |
 def parse_chapters(raw: list[dict], cfg: dict) -> tuple[list[Chapter], list[str]]:
     """Pick the chapter list out of a series page's links. Returns (chapters, debug lines)."""
     groups: dict[str, list[tuple]] = defaultdict(list)
+    # number_from "text2": the number and the title are separate elements with no space between
+    # them in textContent ("Ch. 21" + "70 years later" -> "Ch. 2170"), so read the text nodes
+    # joined with spaces instead (mangafire)
+    spaced = cfg.get("number_from") == "text2"
+    ncfg = {**cfg, "number_from": "text"} if spaced else cfg
     for r in raw:
-        num, span = chapter_number(r["href"], r["text"], cfg)
+        num, span = chapter_number(r["href"], (r.get("text2") if spaced and r.get("text2") else r["text"]), ncfg)
         if num is None and r.get("title"):       # icon-only links: number lives in title="Read Ch. 58"
             num, span = chapter_number(r["href"], r["title"], cfg)
         if num is None and r.get("text2") and r["text2"] != r["text"]:   # text nodes run together
@@ -467,8 +480,14 @@ def parse_chapters(raw: list[dict], cfg: dict) -> tuple[list[Chapter], list[str]
     else:
         chosen = max(groups.values(), key=lambda g: len({i[0] for i in g}))
     out: dict[str, Chapter] = {}
+    dupes: dict[str, int] = {}
     for num, r, span in chosen:
+        if num in out:
+            dupes[num] = dupes.get(num, 1) + 1
         out.setdefault(num, Chapter(num, float(num), r["href"], r["text"], span))
+    if dupes:       # several rows with the same number: only the first is kept
+        notes.append("  duplicate chapter numbers (first kept): "
+                     + ", ".join(f"{n} x{c}" for n, c in sorted(dupes.items(), key=lambda kv: float(kv[0]))))
     return sorted(out.values(), key=lambda c: c.value), notes
 
 

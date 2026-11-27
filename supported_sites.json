@@ -126,10 +126,10 @@
       "mode": "browser",
       "status": {
         "download": "working",
-        "search": "guess"
+        "search": "working"
       },
       "example": "https://mangafire.to/title/xjl3-seraph-of-the-end/chapter/7556773",
-      "notes": ""
+      "notes": "chapter list is paged (20/page); search reads every page"
     },
     {
       "domain": "mangago.me",
