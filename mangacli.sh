@@ -14,6 +14,7 @@
 #   DL_DIR       download folder                    (default: ./downloads)
 #   SEARCH_ARGS  extra flags for manga_search.py    e.g. SEARCH_ARGS="--stop-after 0"
 #   DL_ARGS      extra flags for manga_dl.py        e.g. DL_ARGS="--profile cf_profile"
+#   JOBS         chapters downloaded in parallel    (default: 3)
 
 if (( BASH_VERSINFO[0] < 4 )); then
   echo "mangacli.sh needs bash 4 or newer." >&2
@@ -42,6 +43,7 @@ if [[ -z ${PYTHON:-} ]]; then
 fi
 DL_DIR="${DL_DIR:-./downloads}"
 SEARCH_ARGS="${SEARCH_ARGS:-}"
+JOBS="${JOBS:-3}"
 DL_ARGS="${DL_ARGS:-}"
 
 for f in manga_dl.py manga_search.py; do
@@ -52,10 +54,13 @@ BOLD=$'\e[1m'; DIM=$'\e[2m'; RED=$'\e[31m'; GRN=$'\e[32m'; YEL=$'\e[33m'
 CYN=$'\e[36m'; REV=$'\e[7m'; RST=$'\e[0m'
 
 JSON=""
-CHILD=""
+LOGTMP=""
+PID=()
 cleanup() {
-  [[ -n $CHILD ]] && kill "$CHILD" 2>/dev/null
+  local p
+  for p in "${PID[@]}"; do [[ -n $p ]] && kill "$p" 2>/dev/null; done
   printf '\e[?25h'
+  [[ -n $LOGTMP ]] && rm -rf "$LOGTMP"
   [[ -n $JSON ]] && rm -f "$JSON"
 }
 trap cleanup EXIT
@@ -276,13 +281,15 @@ ST=(); for ((i = 0; i < N; i++)); do ST[i]=waiting; done
 SPIN=('|' '/' '-' '\'); FR=0; CUR=0
 
 render_progress() {
-  local i view start end done_n=0 fail_n=0 label
+  local i view start end done_n=0 fail_n=0 label first=""
   for ((i = 0; i < N; i++)); do
     [[ ${ST[i]} == done ]] && done_n=$((done_n + 1))
     [[ ${ST[i]} == failed ]] && fail_n=$((fail_n + 1))
+    [[ -z $first && ${ST[i]} != done && ${ST[i]} != failed ]] && first=$i
   done
+  CUR=${first:-$((N - 1))}
   view=$((ROWS - 8)); (( view < 3 )) && view=3; (( view > N )) && view=N
-  start=$((CUR - view / 2)); (( start < 0 )) && start=0
+  start=$((CUR - view / 3)); (( start < 0 )) && start=0
   (( start + view > N )) && start=$((N - view))
   end=$((start + view))
   frame_start
@@ -303,23 +310,53 @@ render_progress() {
   frame_flush
 }
 
+# Parallel workers. Sites that use a shared browser profile (Cloudflare cookies) can't be
+# opened by two processes at once, so those run one at a time.
+[[ $JOBS =~ ^[1-9][0-9]*$ ]] || JOBS=3
+SERIAL=0
+[[ $DL_ARGS == *--profile* ]] && SERIAL=1
+if (( ! SERIAL )); then
+  "$PYTHON" -c "import sys; from manga_dl import SITES; sys.exit(0 if SITES.get(sys.argv[1], {}).get('default_profile') else 1)" \
+    "$SOURCE" 2>/dev/null && SERIAL=1
+fi
+if (( SERIAL && JOBS > 1 )); then
+  JOBS=1
+  echo "${DIM}$SOURCE uses a shared browser profile, so chapters download one at a time.${RST}"
+fi
+(( JOBS > N )) && JOBS=$N
+
+LOGTMP="$(mktemp -d "${TMPDIR:-/tmp}/mangacli.XXXXXX")"
+
+start_job() {
+  local i=$1
+  ST[i]=downloading
+  # shellcheck disable=SC2086
+  "$PYTHON" manga_dl.py "${DL_URL[i]}" -o "$DL_DIR" $DL_ARGS </dev/null >"$LOGTMP/$i.log" 2>&1 &
+  PID[i]=$!
+}
+finish_job() {
+  local i=$1
+  if wait "${PID[i]}"; then ST[i]=done; else ST[i]=failed; fi
+  { printf '\n=== Chapter %s  %s  [%s]\n' "${DL_NUM[i]}" "${DL_URL[i]}" "${ST[i]}"
+    cat "$LOGTMP/$i.log"; } >> "$LOG"
+  PID[i]=""
+}
+
 printf '\e[?25l'
 LINES_SHOWN=0
-# shellcheck disable=SC2086
-for ((i = 0; i < N; i++)); do
-  CUR=$i
-  ST[i]=downloading
-  printf '\n=== Chapter %s  %s\n' "${DL_NUM[i]}" "${DL_URL[i]}" >> "$LOG"
-  "$PYTHON" manga_dl.py "${DL_URL[i]}" -o "$DL_DIR" $DL_ARGS </dev/null >> "$LOG" 2>&1 &
-  CHILD=$!
-  while kill -0 "$CHILD" 2>/dev/null; do
-    render_progress
-    FR=$((FR + 1))
-    sleep 0.15
+next=0; running=0; finished=0
+while (( finished < N )); do
+  while (( running < JOBS && next < N )); do
+    start_job "$next"; next=$((next + 1)); running=$((running + 1))
   done
-  if wait "$CHILD"; then ST[i]=done; else ST[i]=failed; fi
-  CHILD=""
+  for ((i = 0; i < N; i++)); do
+    if [[ -n ${PID[i]:-} ]] && ! kill -0 "${PID[i]}" 2>/dev/null; then
+      finish_job "$i"; running=$((running - 1)); finished=$((finished + 1))
+    fi
+  done
   render_progress
+  FR=$((FR + 1))
+  sleep 0.15
 done
 printf '\e[?25h'
 
