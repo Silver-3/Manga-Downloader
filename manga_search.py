@@ -32,13 +32,13 @@ OPTIONS
     --headed            show the browser (needed to click a Cloudflare check)
     --profile DIR       reuse cookies between runs, same as manga_dl.py:
                             python manga_search.py "x" --sites SITE --headed --profile cf_profile
-    --debug             write debug_search_<domain>.txt / _results.png|html / _series.png|html
+    --debug             write debug/debug_search_<domain>.txt / _results.png|html / _series.png|html
     --probe             for --sites SITE: try EVERY known search-URL pattern and report which
                         ones produce results (use it when a site's search URL is wrong)
 
 TUNING A SITE (the same loop as manga_dl.py)
     1. python manga_search.py "series you know exists there" --sites SITE --debug
-    2. Read debug_search_SITE.txt. It lists the search URL tried, every scored link on the
+    2. Read debug/debug_search_SITE.txt. It lists the search URL tried, every scored link on the
        results page, and the chapter-link groups found on the series page.
     3. Wrong/zero results?  Run with --probe, copy the pattern that worked into
        SEARCH[SITE]["search"].  Results found but wrong ones picked?  Set "result_selector".
@@ -56,10 +56,23 @@ SITE CONFIG KEYS (SEARCH dict below; all optional)
     chapters_url     (regex, replacement) turning the series URL into the full chapter-list URL
     chapter_selector CSS selector for the chapter <a> elements (default: biggest group of
                      links that look like chapters)
+    next_selector    CSS selector of the pager's "next page" button, for chapter lists split into
+                     pages: it is clicked until it is gone/disabled, collecting links from every
+                     page (set chapter_selector too, so the page change can be detected)
+    page_delay       ms to wait between pages (sites that rate-limit the pager)
+    total_regex      regex with one group matching the list's total row count in the page text
+                     ("of 394 items"); lets the report say when fewer rows were read
+    challenge_selector  CSS selector of a "verify you're human" popup. With --headed the run waits
+                     (up to 5 min) for you to solve it; headless it stops and says so
     series_wait      CSS selector to wait for on the series page
     number_from      "text" or "href": where to read the chapter number (default: text, then href)
     bare_numbers     chapter links whose text is just "12" or "#12" count too
+    chapters_api     {"url": "/api/...{id}", "chapter_url": "/read/{id}/{cid}"}: fetch the full chapter
+                     list from a JSON endpoint instead of reading links (sites whose page only
+                     renders part of the list). {id} = last part of the series URL, {cid} = the
+                     chapter's id. Falls back to reading links if the call fails.
     mirror_of        domain this site duplicates (skipped unless named with --sites)
+    disabled         True = skipped in normal searches (unless named with --sites)
     handler          "mangadex" = official API, no browser
 
 USING IT FROM OTHER SCRIPTS
@@ -87,7 +100,7 @@ from urllib.parse import quote, quote_plus, urlparse, urlunparse
 
 from playwright.sync_api import sync_playwright
 
-from manga_dl import (BROWSER_ARGS, HIDE_WEBDRIVER, MD_API, UA, VIEWPORT, _api_json,
+from manga_dl import (BROWSER_ARGS, DEBUG_DIR, HIDE_WEBDRIVER, MD_API, UA, VIEWPORT, _api_json,
                       site_tag, supported_sites, wait_for_cloudflare)
 
 # ---- tunables ---------------------------------------------------------------
@@ -116,11 +129,25 @@ _MADARA = {
 # Everything except status is a best guess until the site has been run once.
 SEARCH: dict[str, dict] = {
     "mangadex.org": {"handler": "mangadex", "status": "guess"},
-    "asurascans.com": {"status": "guess", "search": ["/browse?search={q}", "/series?name={q}"]},
-    "atsu.moe": {"status": "guess", "search": ["/search?query={q}", "/search?q={q}"]},
-    "bato1.co.uk": {"status": "guess", "search": ["/search?word={q}", "/search?q={q}"]},
-    "coffeemanga.net": {"status": "guess", **_MADARA},
-    "comix.to": {"status": "guess", "search": ["/search?keyword={q}", "/search?q={q}"]},
+    "asurascans.com": {"status": "working", "search": ["/browse/comics?search={q}"]},
+    # the series page only renders ~9 rows of a virtual list (and embeds 20 chapters); the full
+    # list comes from this JSON endpoint ({id} = last part of the series URL)
+    "atsu.moe": {"status": "working", "search": ["/explore?search={q}"],
+                 "chapters_api": {"url": "/api/manga/allChapters?mangaId={id}",
+                                  "chapter_url": "/read/{id}/{cid}"}},
+    "bato1.co.uk": {"status": "working", "search": ["/filter?keyword={q}"]},
+    "coffeemanga.net": {"status": "wokring", "search": ["/search?q={q}"]},   # not Madara any more
+    # DISABLED for now: a "verify you're human" popup blocks the chapter list (see --debug).
+    # Skipped unless named (--sites comix). Remove "disabled" once it is sorted out.
+    # The chapter list is 20 rows per page with a pager (one row per scanlation group, so a
+    # chapter can appear several times); next_selector makes it click through every page.
+    "comix.to": {"status": "blocked", "disabled": True,
+                 "search": ["/browse?q={q}&sort=relevance%3Adesc"],
+                 "chapter_selector": "li.mchap-item a.mchap-row__primary",
+                 "next_selector": 'button[aria-label="Next page"]',
+                 "page_delay": 1500,                          # ms between pages (rate limit)
+                 "total_regex": r"of (\d+) items",           # "Showing 1 to 20 of 394 items"
+                 "challenge_selector": "div.wafcap"},         # "Verify you're human" popup
     "fanfox.net": {"status": "guess", "search": ["/search?title={q}"],
                    "chapter_selector": "#chapterlist a"},
     "m.fanfox.net": {"status": "guess", "mirror_of": "fanfox.net",
@@ -192,7 +219,7 @@ JS_CHAPTER_LINKS = r"""
 # navigate away) and scrolls to the bottom so lazy lists render. Returns clicks made.
 JS_EXPAND = r"""
 () => {
-  const re = /^(show|view|see|load|read)\s+(all|more)|all chapters|more chapters|^expand/i;
+  const re = /^(show|view|see|load|read)\s+(all|more)(\s+chapters?)?$|(all|more)\s+chapters|^expand/i;
   let n = 0;
   for (const el of document.querySelectorAll('button, a, [role=button], summary, div[class*=cursor]')) {
     const t = (el.textContent || '').trim();
@@ -225,6 +252,7 @@ class Series:
     score: float
     chapters: list[Chapter] = field(default_factory=list)
     fetched: bool = False         # chapters were looked up (only the top N series are)
+    note: str = ""                # warning about the chapter list (incomplete, gaps, ...)
 
 
 @dataclass
@@ -238,10 +266,11 @@ class SiteResult:
 
 
 class Dbg:
-    """Collects a debug report for one site; written to debug_search_<tag>.txt if enabled."""
+    """Collects a debug report for one site; written to debug/debug_search_<tag>.txt if enabled."""
 
     def __init__(self, on: bool, tag: str):
         self.on, self.tag, self.lines = on, tag, []
+        self.warning = ""             # shown in the report next to the site (always, not only --debug)
 
     def log(self, *a) -> None:
         self.lines.append(" ".join(str(x) for x in a))
@@ -250,15 +279,17 @@ class Dbg:
         if not self.on:
             return
         try:
-            page.screenshot(path=f"debug_search_{self.tag}_{name}.png", full_page=False)
-            Path(f"debug_search_{self.tag}_{name}.html").write_text(page.content(), encoding="utf-8")
+            DEBUG_DIR.mkdir(exist_ok=True)
+            page.screenshot(path=str(DEBUG_DIR / f"debug_search_{self.tag}_{name}.png"), full_page=False)
+            (DEBUG_DIR / f"debug_search_{self.tag}_{name}.html").write_text(page.content(), encoding="utf-8")
         except Exception as e:
             self.log(f"snapshot {name} failed: {e}")
 
     def save(self) -> None:
         if self.on:
-            Path(f"debug_search_{self.tag}.txt").write_text("\n".join(self.lines), encoding="utf-8")
-            print(f"  debug files: debug_search_{self.tag}.txt (+ _results/_series .png/.html)",
+            DEBUG_DIR.mkdir(exist_ok=True)
+            (DEBUG_DIR / f"debug_search_{self.tag}.txt").write_text("\n".join(self.lines), encoding="utf-8")
+            print(f"  debug files: {DEBUG_DIR}/debug_search_{self.tag}.txt (+ _results/_series .png/.html)",
                   file=sys.stderr)
 
 
@@ -344,17 +375,26 @@ def norm_num(s: str) -> str:
 def chapter_number(href: str, text: str, cfg: dict) -> tuple[str | None, tuple | None]:
     """(number, span of the number inside href or None). Text first (hrefs can hold IDs)."""
     nf = cfg.get("number_from")
+    tnum = None
     if nf != "href":
         m = TEXT_CH.search(text) or (BARE_NUM.match(text.strip()) if cfg.get("bare_numbers") else None)
         if m:
-            return norm_num(m.group(1)), None
+            tnum = norm_num(m.group(1))
+    hnum = hspan = None
     if nf != "text":
         path = urlparse(href).path
         off = href.find(path) if path else 0
         for rx in HREF_CH:
             m = rx.search(path)
             if m:
-                return norm_num(m.group(1)), (off + m.start(1), off + m.end(1))
+                hnum, hspan = norm_num(m.group(1)), (off + m.start(1), off + m.end(1))
+                break
+    # Text can run into the next element ("Chapter 204" + "1 hour ago" -> 2041, asurascans):
+    # when the href number is a prefix of the text number, the href is the real one.
+    if tnum is not None and not (hnum and tnum != hnum and tnum.startswith(hnum)):
+        return tnum, None
+    if hnum is not None:
+        return hnum, hspan
     return None, None
 
 
@@ -451,6 +491,183 @@ def direct_series(page, cfg: dict, query: str, args, dbg: Dbg) -> Series | None:
     return None
 
 
+JS_FETCH = """
+async (u) => {
+  const r = await fetch(u, {credentials: 'same-origin', headers: {accept: 'application/json'}});
+  return {status: r.status, text: await r.text()};
+}
+"""
+
+
+def _chapter_dicts(node) -> list[dict]:
+    """The longest list of {id, number|title} dicts anywhere inside a parsed JSON value."""
+    best: list[dict] = []
+    stack = [node]
+    while stack:
+        n = stack.pop()
+        if isinstance(n, dict):
+            stack.extend(n.values())
+        elif isinstance(n, list):
+            items = [i for i in n if isinstance(i, dict) and i.get("id") is not None
+                     and (i.get("number") is not None or i.get("title"))]
+            if len(items) > len(best):
+                best = items
+            stack.extend(i for i in n if isinstance(i, (dict, list)))
+    return best
+
+
+def chapters_from_api(page, url: str, cfg: dict, dbg: Dbg) -> list[Chapter]:
+    """Full chapter list from the site's JSON endpoint (cfg["chapters_api"]); [] on failure."""
+    api = cfg["chapters_api"]
+    p = urlparse(url)
+    mid = p.path.rstrip("/").rsplit("/", 1)[-1]
+    base = f"{p.scheme}://{p.netloc}"
+    call = base + api["url"].replace("{id}", mid)
+    try:
+        resp = ev(page, JS_FETCH, call)
+        dbg.log(f"chapters api: {call} -> HTTP {resp['status']}, {len(resp['text'])} bytes",
+                f"  starts: {resp['text'][:300]!r}")
+        items = _chapter_dicts(json.loads(resp["text"]))
+    except Exception as e:
+        dbg.log(f"chapters api failed: {type(e).__name__}: {e}")
+        return []
+    out: dict[str, Chapter] = {}
+    for it in items:
+        num = it.get("number")
+        if isinstance(num, float) and num.is_integer():
+            num = int(num)
+        if num is None:
+            m = TEXT_CH.search(str(it.get("title", "")))
+            num = m.group(1) if m else None
+        if num is None:
+            continue
+        try:
+            n = norm_num(str(num))
+            val = float(n)
+        except ValueError:
+            continue
+        curl = base + api["chapter_url"].replace("{id}", mid).replace("{cid}", str(it["id"]))
+        out.setdefault(n, Chapter(n, val, curl, str(it.get("title", ""))))
+    dbg.log(f"chapters api: {len(items)} entries -> {len(out)} distinct chapter numbers")
+    return sorted(out.values(), key=lambda c: c.value)
+
+
+def challenge_up(page, cfg: dict) -> bool:
+    sel = cfg.get("challenge_selector")
+    try:
+        return bool(sel) and page.locator(sel).count() > 0
+    except Exception:
+        return False
+
+
+def solve_challenge(page, cfg: dict, headed: bool, dbg: Dbg) -> bool:
+    """A 'verify you're human' popup is up. Headed: wait for the person to solve it. True if gone."""
+    if not headed:
+        return False
+    print("  security check on the page: solve it in the browser window "
+          "(waiting up to 5 minutes) ...", file=sys.stderr, flush=True)
+    try:
+        page.bring_to_front()
+        page.locator(cfg["challenge_selector"]).first.scroll_into_view_if_needed(timeout=2000)
+    except Exception:
+        pass
+    t0 = time.time()
+    while challenge_up(page, cfg) and time.time() - t0 < 300:
+        page.wait_for_timeout(1000)
+    gone = not challenge_up(page, cfg)
+    dbg.log("security check " + ("solved" if gone else "still up after 5 minutes"))
+    if gone:
+        page.wait_for_timeout(1500)
+    return gone
+
+
+def collect_pages(page, cfg: dict, dbg: Dbg, headed: bool = False, max_pages: int = 300) -> list[dict]:
+    """Chapter links from every page of a paged chapter list: read the page, click the "next"
+    button (cfg["next_selector"]), wait for the links to change, repeat."""
+    sel = cfg.get("chapter_selector")
+    hrefs = lambda: tuple(l["href"] for l in ev(page, JS_CHAPTER_LINKS, sel))
+
+    def wait_change(key, secs: float) -> bool:
+        for _ in range(int(secs * 4)):
+            page.wait_for_timeout(250)
+            if hrefs() != key:
+                return True
+        return False
+
+    def click_next() -> bool | None:
+        """True = clicked, False = no usable button (last page), None = click failed."""
+        try:
+            nxt = page.locator(cfg["next_selector"]).first
+            if nxt.count() == 0:
+                return False
+            # click from inside the page: a real mouse click can be blocked by a sticky header or
+            # overlay sitting on top of the pager (comix.to), which shows up as a click timeout
+            return bool(nxt.evaluate("""e => {
+                if (e.disabled || e.getAttribute('aria-disabled') === 'true') return false;
+                e.scrollIntoView({block: 'center'}); e.click(); return true; }""", timeout=3000))
+        except Exception as e:
+            dbg.log(f"next click failed: {type(e).__name__}: {str(e).splitlines()[0][:120]}")
+            return None
+
+    blocked = ("a security check is blocking the chapter list; re-run with --headed "
+               "(solve it once, add --profile cf_profile to keep the session)")
+    # The popup can already be up when the page loads (the list is fetched after it), and the
+    # list renders a moment later: handle the popup, then wait for the first rows to appear.
+    for _ in range(48):
+        if challenge_up(page, cfg) and not solve_challenge(page, cfg, headed, dbg):
+            dbg.warning = blocked
+            dbg.log(blocked)
+            return []
+        if ev(page, JS_CHAPTER_LINKS, sel):
+            break
+        page.wait_for_timeout(250)
+    seen: set[str] = set()
+    raw: list[dict] = []
+    total = None
+    if cfg.get("total_regex"):
+        m = re.search(cfg["total_regex"], ev(page, "() => document.body.innerText") or "")
+        total = int(m.group(1)) if m else None
+        dbg.log(f"list total from page text: {total}")
+    stopped = ""
+    for n in range(1, max_pages + 1):
+        links = ev(page, JS_CHAPTER_LINKS, sel)
+        key = tuple(l["href"] for l in links)
+        new = [l for l in links if l["href"] not in seen]
+        seen.update(l["href"] for l in new)
+        raw += new
+        dbg.log(f"list page {n}: {len(links)} links, {len(new)} new")
+        if not new:
+            break
+        if cfg.get("page_delay"):
+            page.wait_for_timeout(cfg["page_delay"])
+        if total and len(raw) >= total:
+            break
+        clicked = click_next()
+        if clicked is not True:
+            break
+        if wait_change(key, 6):
+            continue
+        # the next page never came: a security popup, or just slow
+        if challenge_up(page, cfg):
+            if solve_challenge(page, cfg, headed, dbg):
+                if wait_change(key, 8) or (click_next() is True and wait_change(key, 8)):
+                    continue
+                stopped = f"list stopped after page {n} even after the security check"
+            else:
+                stopped = (f"a security check popped up after list page {n} and the run is headless; "
+                           f"re-run with --headed (solve it, add --profile cf_profile to keep the session)")
+        else:
+            stopped = f"list page {n + 1} did not load after clicking next"
+        dbg.log(stopped)
+        break
+    if total and len(raw) < total:
+        dbg.warning = (f"read {len(raw)} of {total} list rows"
+                       + (f": {stopped}" if stopped else ""))
+    elif stopped:
+        dbg.warning = stopped
+    return raw
+
+
 def get_chapters(page, url: str, cfg: dict, args, dbg: Dbg) -> list[Chapter]:
     cu = cfg.get("chapters_url")
     target = re.sub(cu[0], cu[1], url) if cu else url
@@ -463,7 +680,18 @@ def get_chapters(page, url: str, cfg: dict, args, dbg: Dbg) -> list[Chapter]:
             break
         page.wait_for_timeout(1200)
     page.wait_for_timeout(500)
-    raw = ev(page, JS_CHAPTER_LINKS, cfg.get("chapter_selector"))
+    if args.debug:
+        dbg.snap(page, "series")          # after expanding; re-snapped below if links are read
+    if cfg.get("chapters_api"):
+        chapters = chapters_from_api(page, page.url, cfg, dbg)
+        if chapters:
+            dbg.snap(page, "series")
+            return chapters
+        dbg.log("falling back to the chapter links on the page")
+    if cfg.get("next_selector"):
+        raw = collect_pages(page, cfg, dbg, args.headed)
+    else:
+        raw = ev(page, JS_CHAPTER_LINKS, cfg.get("chapter_selector"))
     chapters, notes = parse_chapters(raw, cfg)
     dbg.log(f"links on page: {len(raw)}  chapters chosen: {len(chapters)}", *notes)
     tpl = infer_template(chapters)
@@ -501,6 +729,7 @@ def search_browser(ctx, domain: str, cfg: dict, query: str, args, dbg: Dbg) -> t
         cands = cands[:args.max_results]
         for s in cands[:args.series_per_site]:
             s.chapters, s.fetched = get_chapters(page, s.url, cfg, args, dbg), True
+            s.note = dbg.warning
         return cands, used
     finally:
         page.close()
@@ -539,6 +768,24 @@ def search_mangadex(query: str, args, dbg: Dbg) -> tuple[list[Series], str]:
     return found, url
 
 
+def coverage_note(chs: list[Chapter]) -> str:
+    """Hint that a chapter list may be incomplete: it doesn't start at 1, or numbers are missing."""
+    ints = sorted({int(c.value) for c in chs if c.value >= 1})
+    if not ints:
+        return ""
+    parts = []
+    if ints[0] > 1:
+        parts.append(f"list starts at chapter {ints[0]}")
+    gaps, prev = [], ints[0]
+    for n in ints[1:]:
+        if n > prev + 1:
+            gaps.append(f"{prev + 1}" if n == prev + 2 else f"{prev + 1}-{n - 1}")
+        prev = n
+    if gaps:
+        parts.append("no chapter numbered " + ", ".join(gaps[:6]) + (" ..." if len(gaps) > 6 else ""))
+    return "; ".join(parts)
+
+
 def run_site(ctx, domain: str, query: str, args) -> SiteResult:
     cfg = site_cfg(domain)
     res = SiteResult(domain, cfg.get("status", "guess"))
@@ -553,6 +800,10 @@ def run_site(ctx, domain: str, query: str, args) -> SiteResult:
         first = (str(e).splitlines() or [""])[0]
         res.error = f"{type(e).__name__}: {first}"[:220]
         dbg.log(traceback.format_exc())
+    for s in res.series:
+        if s.fetched and s.chapters:
+            cov = coverage_note(s.chapters)
+            s.note = "; ".join(x for x in (s.note, cov) if x)
     res.seconds = time.time() - t0
     dbg.save()
     return res
@@ -634,6 +885,8 @@ def print_report(results: list[SiteResult], query: str, args) -> None:
                   f"{s.title} ({s.score:.2f}){flag}")
             if s.fetched and not s.chapters:
                 print(f"{'':>13}series found but no chapter links read: {s.url}")
+            if s.note:
+                print(f"{'':>13}! {s.note}")
             for o in r.series[1:]:
                 print(f"{'':>13}also matched: {o.title} ({o.score:.2f}) {o.url}")
     if none:
@@ -665,7 +918,7 @@ def to_json(results: list[SiteResult]) -> list[dict]:
             "domain": r.domain, "status": r.status, "error": r.error, "search_url": r.search_url,
             "series": [{
                 "title": s.title, "url": s.url, "score": round(s.score, 3), "fetched": s.fetched,
-                "chapter_count": len(s.chapters),
+                "chapter_count": len(s.chapters), "note": s.note,
                 "chapters": [{"number": c.num, "url": c.url} for c in s.chapters],
             } for s in r.series],
         })
@@ -681,18 +934,23 @@ def select_sites(names: str | None, include_mirrors: bool) -> list[str]:
         # allow sites that aren't in manga_dl yet but are in SEARCH or given as full domains
         chosen += [w for w in wanted if "." in w and w not in chosen and not any(w in d for d in known)]
         return chosen
-    return [d for d in known if include_mirrors or not site_cfg(d).get("mirror_of")]
+    return [d for d in known
+            if not site_cfg(d).get("disabled")
+            and (include_mirrors or not site_cfg(d).get("mirror_of"))]
 
 
 def open_browser(pw, args):
+    # Headed: use the window's real size. manga_dl's 3000px-tall viewport is for scrolling
+    # readers; in a visible window it pushes centred popups (security checks) far below the
+    # screen where they can't be seen or clicked.
+    view = {"no_viewport": True} if args.headed else {"viewport": VIEWPORT}
     if args.profile:
         ctx = pw.chromium.launch_persistent_context(
-            str(args.profile), headless=not args.headed, user_agent=UA, viewport=VIEWPORT,
-            args=BROWSER_ARGS)
+            str(args.profile), headless=not args.headed, user_agent=UA, args=BROWSER_ARGS, **view)
         browser = None
     else:
         browser = pw.chromium.launch(headless=not args.headed, args=BROWSER_ARGS)
-        ctx = browser.new_context(user_agent=UA, viewport=VIEWPORT)
+        ctx = browser.new_context(user_agent=UA, **view)
     ctx.add_init_script(HIDE_WEBDRIVER)
     return browser, ctx
 
@@ -762,7 +1020,8 @@ def main() -> None:
     if args.list_sites:
         for d in domains:
             cfg = site_cfg(d)
-            kind = "api" if cfg.get("handler") else "configured" if cfg.get("search") else "generic"
+            kind = ("disabled" if cfg.get("disabled") else "api" if cfg.get("handler")
+                    else "configured" if cfg.get("search") else "generic")
             print(f"{cfg.get('status', 'guess'):<8} {kind:<11} {d}")
         return
     if not domains:

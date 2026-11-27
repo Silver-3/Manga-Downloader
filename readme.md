@@ -27,11 +27,11 @@ A manga downloader made using python and indexes 15+ sites
 - zazamanga.com: working
 
 ## Searcher (0/19)
-- asurascans.com: almost
-- atsu.moe: partial
-- bato1.co.uk: broken
-- coffeemanga.net: broken
-- comix.to: broken
+- asurascans.com: working
+- atsu.moe: working
+- bato1.co.uk: working
+- coffeemanga.net: working
+- comix.to: disabled, broken
 - fanfox.net: broken
 - m.fanfox.net: broken
 - mangaball.com: broken
