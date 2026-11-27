@@ -82,6 +82,7 @@ from __future__ import annotations
 import argparse
 import base64
 import json
+import os
 import re
 import sys
 import time
@@ -676,8 +677,10 @@ def build_title(cleaned: str, cfg: dict, url: str = "") -> str:
 # value: it gets WEBTOON_MANGA instead. "No" is schema-valid (left to right; in Komga you then set
 # the series to WEBTOON once in its own settings). Change it to "YesAndWebtoon" to try that code:
 # a reader that doesn't know it may ignore the whole ComicInfo.xml, so test with one file first.
-MANGA_RTL = "YesAndRightToLeft"
-WEBTOON_MANGA = "No"
+# Both can be overridden from the shell without editing this file, e.g. to try Komga's reading of
+# a non-standard webtoon value on one series:   COMICINFO_WEBTOON=YesAndWebtoon ./mangacli.sh
+MANGA_RTL = os.environ.get("COMICINFO_MANGA", "YesAndRightToLeft")
+WEBTOON_MANGA = os.environ.get("COMICINFO_WEBTOON", "No")
 LONG_STRIP_GENRES = {"long strip", "webtoon"}      # genre names (lower case) meaning "vertical scroll"
 LANGUAGE_ISO = ""                                  # e.g. "en" to add <LanguageISO>; empty = leave out
 
@@ -711,12 +714,16 @@ def comicinfo_xml(info: dict, number: str | None = None, series: str = "") -> by
 
     genres = [clean(g) for g in info.get("genres") or [] if clean(g)]
     year = clean(info.get("year"))
+    summary = clean(info.get("description"))
+    site = clean(info.get("site"))                 # the site the series info was read from
+    if site:
+        summary = f"{summary}\n\nsource: {site}" if summary else f"source: {site}"
     root = ET.Element("ComicInfo", {"xmlns:xsd": "http://www.w3.org/2001/XMLSchema",
                                     "xmlns:xsi": "http://www.w3.org/2001/XMLSchema-instance"})
     fields = [
         ("Series", clean(info.get("name")) or clean(series)),
         ("Number", chapter_number_text(number)),
-        ("Summary", clean(info.get("description"))),
+        ("Summary", summary),
         ("Genre", ", ".join(genres)),
         ("Writer", ", ".join(clean(a) for a in info.get("authors") or [] if clean(a))),
         ("Penciller", ", ".join(clean(a) for a in info.get("artists") or [] if clean(a))),

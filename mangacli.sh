@@ -278,8 +278,9 @@ pick_chapters() {
 pick_chapters
 
 # ---- 4b. series info for ComicInfo.xml ---------------------------------------
-# MangaDex is asked by name; the picked source's series page is the fallback. If nothing is
-# found the chapters are still downloaded, just without ComicInfo.xml.
+# The series page of the source you picked (the site the chapters come from) is read first.
+# Only if that gives nothing, MangaDex is asked by name as a fallback. If nothing is found the
+# chapters are still downloaded, just without ComicInfo.xml.
 META_FILE=""
 if [[ $COMICINFO != 0 ]]; then
   if [[ ! -f manga_metadata.py ]]; then
@@ -287,11 +288,25 @@ if [[ $COMICINFO != 0 ]]; then
   else
     echo "${DIM}Fetching series info (genres, summary)...${RST}"
     METAJSON="$(mktemp "${TMPDIR:-/tmp}/mangacli.XXXXXX.json")"
-    # shellcheck disable=SC2086
-    "$PYTHON" manga_metadata.py "$QUERY" --sites mangadex --url "${SRC_URL[SRC_PICK]}" --stop-after 1 \
-      $META_ARGS --json "$METAJSON" >/dev/null 2>&1 </dev/null
-    META_SRC="$("$PYTHON" -c 'import json, sys; print(json.load(open(sys.argv[1])).get("merged", {}).get("site", ""))' \
-                "$METAJSON" 2>/dev/null)"
+    META_SRC=""
+    read_meta_site() {
+      "$PYTHON" -c 'import json, sys; print(json.load(open(sys.argv[1])).get("merged", {}).get("site", ""))' \
+        "$METAJSON" 2>/dev/null
+    }
+    if [[ -n ${SRC_URL[SRC_PICK]} ]]; then
+      # same site the chapters come from: read its series page directly
+      # shellcheck disable=SC2086
+      "$PYTHON" manga_metadata.py "$QUERY" --url "${SRC_URL[SRC_PICK]}" \
+        $META_ARGS --json "$METAJSON" >/dev/null 2>&1 </dev/null
+      META_SRC="$(read_meta_site)"
+    fi
+    if [[ -z $META_SRC && $SOURCE != mangadex.org ]]; then
+      echo "${DIM}$SOURCE gave no series info, trying MangaDex...${RST}"
+      # shellcheck disable=SC2086
+      "$PYTHON" manga_metadata.py "$QUERY" --sites mangadex --stop-after 1 \
+        $META_ARGS --json "$METAJSON" >/dev/null 2>&1 </dev/null
+      META_SRC="$(read_meta_site)"
+    fi
     if [[ -n $META_SRC ]]; then
       META_FILE="$METAJSON"
       echo "${DIM}Series info from $META_SRC; ComicInfo.xml will be added to each .cbz.${RST}"
