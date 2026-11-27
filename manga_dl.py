@@ -1,0 +1,1036 @@
+#!/usr/bin/env python3
+r"""
+manga_dl.py - download manga chapters as .cbz files named "{title} - Chapter {NN}.cbz"
+
+QUICK START
+    pip install playwright
+    playwright install chromium
+    python manga_dl.py "<chapter url>"
+
+USAGE
+    python manga_dl.py URL [URL ...] [-o DIR] [--debug]
+    python manga_dl.py --list urls.txt [-o DIR] [--debug]    # one URL per line, '#' = comment
+    python manga_dl.py --sites                               # show supported sites + status
+    python manga_dl.py --write-sites [FILE]                  # write supported_sites.json
+
+OPTIONS
+    -o, --out DIR      where the .cbz files go (default: current directory)
+    -l, --list FILE    read URLs from a text file as well as the command line
+    --debug            print progress and write debug_<domain>.txt / .png / .html
+                       (send the .txt when a site misbehaves; it is small and has
+                       everything needed to write a site config)
+    --headed           show the browser window (also needed to click a Cloudflare check)
+    --profile DIR      keep cookies in DIR between runs, so a Cloudflare check you
+                       solved once by hand is reused:
+                           python manga_dl.py URL --headed --profile cf_profile
+                           python manga_dl.py URL --profile cf_profile
+
+OUTPUT
+    "{series title} - Chapter {NN}.cbz", chapter number zero-padded to CHAPTER_DIGITS
+    (1 -> 01, 21 -> 21, 131 -> 131, 12.5 -> 12.5). Pages inside are 001.ext, 002.ext, ...
+    in reading order. The tool exits non-zero if any URL failed and lists them at the end.
+
+SUPPORTED SITES
+    Run --sites for the live list. The same data is written to supported_sites.json by
+    --write-sites, so other scripts can read it without importing this module:
+        {"sites": [{"domain", "mode": "api|browser|paged", "example", "notes",
+                    "status": {"download": "...", "search": "..."}}]}
+    "download" is this script's status for the site (set in SITE_INFO below); "search" is
+    manga_search.py's status for it (set in SEARCH there), so each is tuned separately.
+    Status: working (confirmed), configured (built from a debug file, not re-run yet),
+    guess (layout never seen; generic logic), blocked (Cloudflare; needs --profile).
+    Unlisted sites go through the generic logic and often work.
+
+USING IT FROM OTHER SCRIPTS
+    from manga_dl import download_chapter, is_supported, supported_sites, site_status
+    cbz = download_chapter(url, out_dir="library", debug=False, profile=None)   # -> Path
+    is_supported(url)       # True if the domain has a config
+    site_status(url)        # download status: "working" / "configured" / "guess" / "blocked" / "generic"
+    site_status(url, "search")   # the same for manga_search.py
+    supported_sites()       # list of dicts, same shape as supported_sites.json
+    The module also exposes SITES (the per-site configs) and normalize_title /
+    pad_chapter if you want the same naming elsewhere.
+
+HOW IT WORKS
+    mangadex.org           official API, no browser.
+    one page per URL       (mangahere, fanfox) visits page 1..N and reads the main image.
+    everything else        headless Chromium with a tall (3000px) viewport; scrolls or
+                           flips the reader, collecting every page image as it loads
+                           (in-page fetch, canvas draw for blob: images, referer download
+                           for cross-origin hosts). Pages are sorted by page number, else
+                           by position on the page.
+
+ADDING A SITE
+    1. python manga_dl.py URL --debug      (writes debug_<domain>.txt)
+    2. In the .txt, find the page images' class/id/attribute and add to SITES:
+           "example.com": {"selector": "img.page", "title_strip": [r"\s*\|\s*Example$"]}
+       Keys: selector, title_strip, title_js, title_pattern, url_chapter, query, group,
+       expected_js, eager, dismiss, paged, handler (see the comment above SITES).
+    3. Add an entry in SITE_INFO (status + example URL) so it shows up in --sites.
+
+KNOWN LIMITS
+    Cloudflare checks may need --headed --profile once. Locked/paid chapters that the
+    site itself won't show you can't be downloaded. Sites change; if one breaks, re-run
+    with --debug.
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import json
+import re
+import sys
+import time
+import traceback
+import urllib.request
+import zipfile
+from pathlib import Path
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
+
+from playwright.sync_api import sync_playwright
+
+# ---- tunables ---------------------------------------------------------------
+MIN_SIDE = 300          # ignore images smaller than this (logos, icons, ads); 0 if site has a selector
+# A tall viewport is the headless equivalent of "zooming out": far more of the
+# page is in view (and lazy-loads) per scroll step.
+VIEWPORT = {"width": 1280, "height": 3000}
+SCROLL_FRACTION = 0.9   # fraction of the viewport to scroll per tick
+SCROLL_PAUSE = 0.2      # seconds to let things settle after each tick
+SETTLE_PASSES = 4       # stop after this many bottom-of-page checks with nothing new
+MAX_SECONDS = 300       # hard cap on the scroll phase
+CHAPTER_DIGITS = 2      # zero-pad chapter number to this many digits (1 -> 01)
+CF_WAIT_HEADLESS = 30   # seconds to wait for a Cloudflare check to clear on its own
+CF_WAIT_HEADED = 180    # ...and when a window is open for you to click it
+UA = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+)
+BROWSER_ARGS = ["--disable-blink-features=AutomationControlled"]
+HIDE_WEBDRIVER = "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
+
+# ---- per-site hooks (add new sites here) ------------------------------------
+#   title_strip   : regexes removed from the title before normalising it
+#   title_js      : JS returning a better title than <title> (e.g. an og:title meta)
+#   title_pattern : regex with named groups (name, num) when the title isn't "... Chapter N"
+#   url_chapter   : regex (1 group) to read the chapter number from the URL when the
+#                   title has none
+#   query         : query params the site needs in the URL
+#   selector      : CSS selector that matches ONLY the real page images
+#   group         : CSS selector of the container holding 1-2 pages (spreads)
+#   expected_js   : JS returning the chapter's total page count, if the page shows it
+#   eager         : every page <img> is in the DOM from the start, so stop scrolling as
+#                   soon as all of them are collected
+#   dismiss       : CSS selectors of popups/close buttons to click (tried every step)
+#   paged         : one page per URL: {"count_js": JS -> page count,
+#                   "page_url": (regex, template with {n}),
+#                   "selector_tmpl": optional per-page selector with {n}}; visits every page
+#   handler       : skip the browser entirely and use a dedicated downloader (API sites)
+_MANGAHERE_PAGED = {
+    "count_js": "() => window.imagecount || null",
+    "page_url": (r"/\d+\.html$", "/{n}.html"),
+}
+SITES = {
+    "mangadex.org": {"handler": "mangadex"},
+    "mangaplus.shueisha.co.jp": {
+        # title looks like "[#001] <name> | MANGA Plus"
+        "title_strip": [r"\s*[-|–—]\s*MANGA\s*Plus.*$"],
+        "title_pattern": r"^\[#?(?P<num>\d+(?:\.\d+)?)\]\s*(?P<name>.+)$",
+        "selector": "img.zao-image",        # pages are decrypted blob: images
+        "group": ".zao-container",          # a spread = 2 pages in one container
+        # NB: the footer total (e.g. 52) also counts the 3 ad/banner/last pages, so
+        # it is not used as an expected count here.
+    },
+    "mangafire.to": {
+        "title_strip": [r"\s*[-|–—]\s*MangaFire.*$"],
+    },
+    "mangadot.net": {
+        "title_strip": [r"\s*[-|–—]\s*MangaDot.*$"],
+        "query": {"source": "user"},   # chapter page won't load without this
+    },
+    "mangacherri.com": {
+        # title looks like "Read <name> Chapter 1 free at MangaCherri"
+        "title_strip": [r"\s+free at MangaCherri.*$"],
+        "selector": "img[data-page]",   # only real pages, not ads/covers/logos
+    },
+    "mgeko.cc": {
+        # title looks like "Manga: <name> Chapter - 1-eng-li"
+        "title_strip": [r"^\s*Manga:\s*", r"\s*[-|–—]\s*Mgeko.*$"],
+        # real pages have id="image-N"; the trailing "Mgeko credits" image doesn't
+        "selector": 'img.mgr-page[id^="image-"]',
+    },
+    "asurascans.com": {
+        # title looks like "<name> Chapter 1 - Read Online | Asura Scans"
+        "title_strip": [r"\s*[-|–—]\s*Read Online.*$", r"\s*[-|–—]\s*Asura\s*Scans?.*$"],
+        "selector": "img[data-page-index]",   # pages only; comment images/avatars excluded
+    },
+    "mangakatana.com": {
+        "selector": "#imgs .wrap_img img",    # long strip; avatars/comment images excluded
+    },
+    "weebcentral.com": {
+        # title looks like "Chapter 1 | <name> | Weeb Central"
+        "title_strip": [r"\s*\|\s*Weeb Central\s*$"],
+        "title_pattern": r"^Chapter (?P<num>\d+(?:\.\d+)?)\s+(?P<name>.+)$",
+        "selector": "section#chapter-images img",
+    },
+    "atsu.moe": {
+        "selector": "#reader-scroll-inner img",   # reader strip only, not comment images
+    },
+    "comix.to": {
+        # title looks like "<name> · Ch.1"
+        "selector": "img.rpage-page__img",
+    },
+    "zazamanga.com": {
+        "selector": "img.wp-manga-chapter-img",   # includes the thin sliced pages
+        "eager": True,
+    },
+    "mangaball.com": {
+        # <title> truncates long names with "..."; og:title has the full one
+        "title_js": "() => (document.querySelector('meta[property=\"og:title\"]') || {}).content",
+        "title_strip": [r"\s*[-|]\s*Korean Manhwa.*$", r"\s*\|\s*MangaBall.*$"],
+        "selector": 'div[class~="max-w-[800px]"] img',
+    },
+    "mangahere.cc": {
+        # title looks like "<name> 1 - Read <name> Chapter 1 Online - Page 1"
+        "title_pattern": r"^.*? - Read (?P<name>.+?) Chapter (?P<num>\d+(?:\.\d+)?)\b",
+        "url_chapter": r"/c(\d+(?:\.\d+)?)/",
+        "selector": "img.reader-main-img",
+        "paged": _MANGAHERE_PAGED,
+    },
+    "fanfox.net": {   # desktop site: the whole chapter is one lazy-loaded strip on every N.html
+        # title looks like "<n> 1 - Read <n> 1 Online - Page 1"
+        "title_pattern": r"^.*? - Read (?P<name>.+?) (?P<num>\d+(?:\.\d+)?) Online\b",
+        "url_chapter": r"/c(\d+(?:\.\d+)?)/",
+        "selector": "img.reader-main-img",     # lazy: starts as a loading.jpg placeholder
+        "expected_js": "() => window.imagecount || null",
+    },
+    "m.fanfox.net": {   # mobile site: title is just the series name; page list is a <select>
+        "url_chapter": r"/c(\d+(?:\.\d+)?)/",
+        "selector": "img#image",
+        "paged": {
+            "count_js": "() => document.querySelectorAll('select.mangaread-page option').length || null",
+            "page_url": (r"/\d+\.html$", "/{n}.html"),
+        },
+    },
+    # ---- configured from debug files
+    "mangago.me": {
+        # title looks like "<n> Ch.1 Page 1 - Mangago"
+        "title_strip": [r"\s*Page\s*\d+\s*[-|–—]\s*Mangago.*$"],
+        "selector": "#pic_container img",
+        "paged": {
+            "count_js": "() => window.total_pages || null",
+            "page_url": (r"/pg-\d+/?$", "/pg-{n}/"),
+            # the page also preloads the next image, so pick this page's own <img id=pageN>
+            "selector_tmpl": "#pic_container img#page{n}",
+        },
+    },
+    "bato1.co.uk": {
+        # login popups keep appearing; click any close button each step
+        "dismiss": ['button[aria-label="Close" i]', '[data-bs-dismiss="modal"]',
+                    '.modal .btn-close', '.modal button.close', 'button.close',
+                    '[class*="modal"] [class*="close"]', '[class*="popup"] [class*="close"]'],
+    },
+    "coffeemanga.net": {
+        "selector": "img.wp-manga-chapter-img",   # standard Madara theme reader
+        "eager": True,
+    },
+}
+DEFAULT_SITE: dict = {}
+COMMON_STRIP = [r"^\s*Read\s+"]       # applied to every site's title first
+
+
+def site_config(url: str) -> dict:
+    host = urlparse(url).netloc.lower().removeprefix("www.")
+    return SITES.get(host, DEFAULT_SITE)
+
+
+def site_tag(url: str) -> str:
+    """Filename-safe domain, used to tell debug files from different sites apart."""
+    host = urlparse(url).netloc.lower().removeprefix("www.")
+    return re.sub(r"[^a-z0-9.-]", "_", host) or "site"
+
+
+def apply_site_query(url: str, cfg: dict) -> str:
+    """Add any query params the site requires (e.g. ?source=user) if missing."""
+    extra = cfg.get("query")
+    if not extra:
+        return url
+    parts = urlparse(url)
+    query = dict(parse_qsl(parts.query, keep_blank_values=True))
+    for k, v in extra.items():
+        query.setdefault(k, v)
+    return urlunparse(parts._replace(query=urlencode(query)))
+
+
+# ---- supported-site registry (status shown by --sites / written to supported_sites.json)
+#   working    : confirmed by a real run
+#   configured : built from that site's debug file, not re-run yet
+#   guess      : layout never seen; generic logic + best guesses
+#   blocked    : Cloudflare stops headless browsers; use --headed --profile once
+SITE_INFO = {
+    "mangadex.org": {"status": "working", "notes": "official API, no browser",
+                     "example": "https://mangadex.org/chapter/ae0267af-0785-466b-bb80-fddf2b44abec"},
+    "mangafire.to": {"status": "working",
+                     "example": "https://mangafire.to/title/xjl3-seraph-of-the-end/chapter/7556773"},
+    "mangadot.net": {"status": "working", "notes": "?source=user is added automatically",
+                     "example": "https://mangadot.net/chapter/3245830"},
+    "mangacherri.com": {"status": "working", "example": "https://mangacherri.com/read/48356"},
+    "mgeko.cc": {"status": "working",
+                 "example": "https://www.mgeko.cc/reader/en/bg73-the-demon-king-overrun-by-heroes-chapter-1-eng-li/"},
+    "asurascans.com": {"status": "working",
+                       "example": "https://asurascans.com/comics/the-hero-cannot-rest-7de80a82/chapter/1"},
+    "mangaplus.shueisha.co.jp": {"status": "working",
+                                 "notes": "free chapters only; ad pages are skipped",
+                                 "example": "https://mangaplus.shueisha.co.jp/viewer/1028732"},
+    "mangakatana.com": {"status": "working",
+                        "example": "https://mangakatana.com/manga/three-sisters-in-love-with-you.27495/c1"},
+    "weebcentral.com": {"status": "working",
+                        "example": "https://weebcentral.com/chapters/01J76XZ7ZXH126VP07DVA1A0VR"},
+    "atsu.moe": {"status": "working", "example": "https://atsu.moe/read/BwlMh/sP6nVF"},
+    "comix.to": {"status": "working",
+                 "example": "https://comix.to/title/l9vj2-the-demon-king-overrun-by-heroes/6024431-chapter-1"},
+    "zazamanga.com": {"status": "working",
+                      "example": "https://www.zazamanga.com/manga/after-ten-millennia-in-hell/chapter-1"},
+    "mangaball.com": {"status": "working",
+                      "example": "https://mangaball.com/chapter-detail/6b09110ece5f5d78ec6d36cc"},
+    "mangahere.cc": {"status": "working", "notes": "one page per URL",
+                     "example": "https://www.mangahere.cc/manga/zeikin_de_katta_hon/c001/1.html"},
+    "fanfox.net": {"status": "working", "notes": "scroll-strip reader; page count from imagecount",
+                   "example": "https://fanfox.net/manga/the_lazy_prince_becomes_a_genius/c001/1.html"},
+    "m.fanfox.net": {"status": "working", "notes": "one page per URL",
+                     "example": "https://m.fanfox.net/manga/regression_of_the_third_prince/c001/1.html"},
+    "mangago.me": {"status": "working", "notes": "one page per URL (pg-N); count from total_pages",
+                   "example": "https://www.mangago.me/read-manga/the_hunter_s_gonna_lay_low/uu/br_chapter-262519/pg-1/"},
+    "bato1.co.uk": {"status": "working", "notes": "login popups are auto-closed",
+                    "example": "https://bato1.co.uk/read/the-demon-maid-only-wants-to-be-bullied-by-the-villainess/chapter-1"},
+    "coffeemanga.net": {"status": "working", "notes": "standard Madara reader",
+                        "example": "https://coffeemanga.net/manga/nazbt5hgqf9mtrv/chapter-1/"},
+}
+
+
+def _host(url: str) -> str:
+    return urlparse(url).netloc.lower().removeprefix("www.")
+
+
+def _search_status(domain: str) -> str:
+    """manga_search.py's status for a domain. Imported lazily (manga_search imports this
+    module, so a top-level import would be circular); 'unknown' if it can't be loaded."""
+    try:
+        from manga_search import site_cfg
+    except Exception:
+        return "unknown"
+    return site_cfg(domain).get("status", "guess")
+
+
+def supported_sites() -> list[dict]:
+    """Every known site as a plain dict (the same shape supported_sites.json uses).
+    status is {"download": ..., "search": ...}."""
+    out = []
+    for domain in sorted(set(SITES) | set(SITE_INFO)):
+        cfg, info = SITES.get(domain, {}), SITE_INFO.get(domain, {})
+        mode = "api" if cfg.get("handler") else "paged" if cfg.get("paged") else "browser"
+        out.append({"domain": domain, "mode": mode,
+                    "status": {"download": info.get("status", "guess"),
+                               "search": _search_status(domain)},
+                    "example": info.get("example"), "notes": info.get("notes", "")})
+    return out
+
+
+def site_status(url: str, kind: str = "download") -> str:
+    """'working' / 'configured' / 'guess' / 'blocked', or 'generic' for unlisted sites.
+    kind is "download" (this script) or "search" (manga_search.py)."""
+    host = _host(url)
+    if host in SITES or host in SITE_INFO:
+        if kind == "search":
+            return _search_status(host)
+        return SITE_INFO.get(host, {}).get("status", "guess")
+    return "generic"
+
+
+def is_supported(url: str) -> bool:
+    """True if this domain has a config (unlisted sites may still work generically)."""
+    host = _host(url)
+    return host in SITES or host in SITE_INFO
+
+
+def write_sites_file(path: str | Path = "supported_sites.json") -> Path:
+    path = Path(path)
+    payload = {"generated_by": "manga_dl.py --write-sites",
+               "updated": time.strftime("%Y-%m-%d"),
+               "status_note": "status.download = manga_dl.py, status.search = manga_search.py",
+               "status_meaning": {
+                   "working": "confirmed by a real run",
+                   "configured": "built from a debug file, not re-run yet",
+                   "guess": "layout never seen; generic logic + guesses",
+                   "blocked": "Cloudflare; needs --headed --profile once",
+                   "generic": "(not listed) unlisted sites use the generic logic",
+                   "unknown": "(search only) manga_search.py could not be loaded"},
+               "sites": supported_sites()}
+    path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return path
+
+
+# ---- in-page JavaScript -----------------------------------------------------
+# Finds the element that actually scrolls (reader container or the window) and
+# scrolls it one tick. Returns progress info.
+JS_SCROLL = r"""
+(fraction) => {
+  let best = null, bestH = 0;
+  for (const el of document.querySelectorAll('*')) {
+    const cs = getComputedStyle(el);
+    if ((cs.overflowY === 'auto' || cs.overflowY === 'scroll') &&
+        el.scrollHeight > el.clientHeight + 200 && el.scrollHeight > bestH) {
+      best = el; bestH = el.scrollHeight;
+    }
+  }
+  const useWin = !best || document.documentElement.scrollHeight >= bestH;
+  const sc = useWin ? document.scrollingElement : best;
+  const step = Math.max(200, (useWin ? window.innerHeight : sc.clientHeight) * fraction);
+  sc.scrollTop = sc.scrollTop + step;
+  const atBottom = sc.scrollTop + sc.clientHeight >= sc.scrollHeight - 5;
+  return {atBottom, height: sc.scrollHeight, top: sc.scrollTop};
+}
+"""
+
+# Paged (Swiper) readers only render the slides near the current one, so we have to
+# flip through them. Advances one slide via the Swiper instance; returns null if the
+# page has no Swiper (then we fall back to scrolling).
+JS_SWIPER_NEXT = r"""
+() => {
+  const el = document.querySelector('.swiper');
+  const sw = el && el.swiper;
+  if (!sw) return null;
+  if (!sw.isEnd) sw.slideNext(0);
+  return {atBottom: sw.isEnd, top: sw.activeIndex, height: sw.slides.length};
+}
+"""
+
+# True once every <img> in the active Swiper slide has finished loading.
+JS_ACTIVE_LOADED = r"""
+() => {
+  const s = document.querySelector('.swiper-slide-active');
+  if (!s) return true;
+  return [...s.querySelectorAll('img')].every(i => i.complete && i.naturalWidth > 0);
+}
+"""
+
+# True once every image currently in the viewport has finished loading.
+JS_VIEWPORT_LOADED = r"""
+() => [...document.images].every(i => {
+  const r = i.getBoundingClientRect();
+  if (r.bottom < 0 || r.top > innerHeight || r.width < 50) return true;
+  return i.complete && !/\/(loading|spinner|placeholder)[^\/]*$/i.test((i.currentSrc || i.src).split('?')[0]);
+})
+"""
+
+# True once the page's main image (one-page-per-URL readers) has really loaded.
+JS_MAIN_LOADED = r"""
+(sel) => {
+  const i = document.querySelector(sel);
+  return !!i && i.complete && i.naturalWidth > 0 && !/loading|spinner/i.test(i.currentSrc || i.src);
+}
+"""
+
+# Page count the reader itself reports (progress bar), used to verify we got everything.
+JS_EXPECTED = r"""
+() => {
+  const p = document.querySelector('.reader-progress');
+  const v = p && parseInt(p.getAttribute('aria-valuemax'), 10);
+  return v || null;
+}
+"""
+
+# Clicks the first visible element matching each selector (popups, login modals...).
+JS_DISMISS = r"""
+(selectors) => {
+  let n = 0;
+  for (const s of selectors) {
+    let list = [];
+    try { list = document.querySelectorAll(s); } catch (e) { continue; }
+    for (const el of list) {
+      const r = el.getBoundingClientRect();
+      if (r.width > 0 && r.height > 0 && getComputedStyle(el).visibility !== 'hidden') {
+        el.click(); n++; break;
+      }
+    }
+  }
+  return n;
+}
+"""
+
+# Collects large, fully-loaded <img>/<canvas> elements, skipping keys already
+# collected. Images are read in-page via fetch(); if that fails (CORS, or a blob: URL
+# the site already revoked) the decoded image is drawn onto a canvas instead; if the
+# canvas is tainted (cross-origin), b64 stays null and Python downloads src.
+JS_COLLECT = r"""
+async ([minSide, selector, known, group]) => {
+  const PLACEHOLDER = /\/(loading|spinner|placeholder)[^\/]*$/i;
+  const knownSet = new Set(known);
+  const out = [];
+  const toB64 = (blob) => new Promise((res) => {
+    const r = new FileReader();
+    r.onloadend = () => res(r.result.split(',')[1]);
+    r.readAsDataURL(blob);
+  });
+  const numOf = (el) => {
+    const numEl = el.closest('[data-number]');
+    let num = numEl ? numEl.getAttribute('data-number') : null;
+    if (!num && el.getAttribute('data-page')) num = el.getAttribute('data-page');
+    if (!num) {
+      const m = (el.getAttribute('alt') || '').match(/(\d+)\s*$/);
+      if (m) num = m[1];
+    }
+    if (!num) {
+      const m = (el.id || '').match(/^page(\d+)$/);
+      if (m) num = m[1];
+    }
+    return num;
+  };
+  for (const el of document.querySelectorAll(selector || 'canvas, img')) {
+    try {
+      const num = numOf(el);
+      // position of the page (or of its spread container) + order inside the container
+      const g = group ? el.closest(group) : null;
+      const y = (g || el).getBoundingClientRect().top + window.scrollY;
+      const sub = g ? [...g.querySelectorAll(selector || 'img')].indexOf(el) : 0;
+      if (el.tagName === 'CANVAS') {
+        if (el.width < minSide || el.height < minSide) continue;
+        if (num && knownSet.has('n' + num)) continue;
+        const url = el.toDataURL('image/png');
+        const key = num ? 'n' + num : 'c' + url.length + ':' + url.slice(-80);
+        if (knownSet.has(key)) continue;
+        out.push({key, num, y, sub, ext: 'png', src: null, b64: url.split(',')[1]});
+      } else {
+        if (!el.complete || el.naturalWidth < Math.max(minSide, 1) ||
+            el.naturalHeight < Math.max(minSide, 1)) continue;
+        const src = el.currentSrc || el.src;
+        if (!src || src.startsWith('data:')) continue;
+        if (PLACEHOLDER.test(src.split('?')[0])) continue;   // lazy-load placeholder, not a page
+        const key = num ? 'n' + num : src;
+        if (knownSet.has(key)) continue;
+        let ext = (src.split('?')[0].split('.').pop() || 'jpg').toLowerCase();
+        if (!/^[a-z0-9]{2,4}$/.test(ext)) ext = 'jpg';
+        ext = ext.replace('jpeg', 'jpg');
+        let b64 = null;
+        try {
+          const blob = await (await fetch(src)).blob();
+          if (blob.type.startsWith('image/')) {
+            ext = blob.type.split('/')[1].replace('jpeg', 'jpg');
+            b64 = await toB64(blob);
+          }
+        } catch (e) { /* CORS, or a blob: URL the site already revoked */ }
+        if (!b64) {  // draw the decoded image instead (works for blob:/same-origin)
+          try {
+            const c = document.createElement('canvas');
+            c.width = el.naturalWidth; c.height = el.naturalHeight;
+            c.getContext('2d').drawImage(el, 0, 0);
+            b64 = c.toDataURL('image/png').split(',')[1];
+            ext = 'png';
+          } catch (e) { /* tainted canvas: Python downloads src instead */ }
+        }
+        out.push({key, num, y, sub, ext, src, b64});
+      }
+    } catch (e) { /* tainted canvas etc. */ }
+  }
+  return out;
+}
+"""
+
+# Compact description of everything that matters for writing a site config: every
+# image/canvas (class, alt, data-*, size, position, parents), plus visible fixed
+# overlays (popups) and their close buttons.
+JS_DESCRIBE = r"""
+() => {
+  const sizeOf = (el) => { const r = el.getBoundingClientRect();
+    return Math.round(r.width) + 'x' + Math.round(r.height) + '@' + Math.round(r.top + scrollY); };
+  const name = (el) => el.tagName.toLowerCase() + (el.id ? '#' + el.id : '') +
+    (typeof el.className === 'string' && el.className.trim()
+      ? '.' + el.className.trim().split(/\s+/).slice(0, 3).join('.') : '');
+  const chain = (el) => { const o = []; let p = el.parentElement;
+    for (let i = 0; i < 4 && p; i++, p = p.parentElement) o.push(name(p)); return o.join(' < '); };
+  const skip = new Set(['src', 'srcset', 'style', 'class', 'alt', 'id', 'width', 'height',
+                        'loading', 'decoding', 'sizes', 'crossorigin']);
+  const attrs = (el) => [...el.attributes].filter(a => !skip.has(a.name))
+    .map(a => a.name + '=' + String(a.value).slice(0, 70)).join(' ');
+  const images = [...document.images].slice(0, 400).map((el, i) =>
+    `[${i}] ${name(el)} nat=${el.naturalWidth}x${el.naturalHeight} box=${sizeOf(el)} ` +
+    `alt="${(el.alt || '').slice(0, 60)}" ${attrs(el)} src=${(el.currentSrc || el.src || '').slice(0, 150)} ` +
+    `| ${chain(el)}`);
+  const canvases = [...document.querySelectorAll('canvas')].slice(0, 100).map((el, i) =>
+    `[${i}] ${name(el)} ${el.width}x${el.height} box=${sizeOf(el)} ${attrs(el)} | ${chain(el)}`);
+  const overlays = [...document.querySelectorAll('body *')].filter(el => {
+    const cs = getComputedStyle(el);
+    return cs.position === 'fixed' && el.offsetWidth > 150 && el.offsetHeight > 100 &&
+           cs.display !== 'none' && cs.visibility !== 'hidden';
+  }).slice(0, 15).map(el => {
+    const closers = [...el.querySelectorAll('button, a, [role=button], svg, i, span')].filter(b =>
+      /close|dismiss|cancel|×|✕/i.test((b.getAttribute('aria-label') || '') + ' ' +
+        (b.className && b.className.baseVal !== undefined ? b.className.baseVal : b.className) +
+        ' ' + (b.textContent || '').trim().slice(0, 12))).slice(0, 4).map(name);
+    return `${name(el)} box=${sizeOf(el)} text="${(el.innerText || '').trim().replace(/\s+/g, ' ').slice(0, 80)}" ` +
+           `closers=[${closers.join(', ')}]`;
+  });
+  return {images, canvases, overlays};
+}
+"""
+
+
+# ---- titles -----------------------------------------------------------------
+def sanitize(name: str) -> str:
+    name = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "", name)
+    return re.sub(r"\s+", " ", name).strip(" .") or "chapter"
+
+
+def clean_title(raw: str, patterns: list[str]) -> str:
+    for p in COMMON_STRIP + list(patterns):
+        raw = re.sub(p, "", raw, flags=re.I)
+    return sanitize(raw)
+
+
+# Greedy name so the LAST "Chapter N" wins; anything after the number is dropped.
+CHAPTER_RE = re.compile(
+    r"^(?P<name>.*)\b(?:chapter|chap\.?|ch\.?)[\s\-–—:.#]*(?P<num>\d+(?:\.\d+)?)", re.I)
+URL_CHAPTER_RE = re.compile(r"chapter[-_/](\d+(?:[-_.]\d+)?)", re.I)
+SEPARATORS = " -–—:|·•"
+
+
+def pad_chapter(num: str) -> str:
+    whole, _, frac = num.partition(".")
+    whole = whole.lstrip("0").rjust(CHAPTER_DIGITS, "0") if whole.strip("0") else "0" * CHAPTER_DIGITS
+    return f"{whole}.{frac}" if frac else whole
+
+
+def normalize_title(cleaned: str, url: str = "") -> str:
+    """Return '{title} - Chapter {NN}' whatever separator the site used."""
+    m = CHAPTER_RE.match(cleaned)
+    if m:
+        name = m["name"].rstrip(SEPARATORS)
+        num = m["num"]
+        if not name:   # "Chapter 1 - <name> - <site>": take the first segment after it
+            rest = cleaned[m.end():].lstrip(SEPARATORS)
+            name = re.split(r"\s+[-|–—]\s+", rest)[0].strip()
+    else:
+        um = URL_CHAPTER_RE.search(url)      # fallback: chapter number from the URL
+        if not um:
+            return cleaned
+        name, num = cleaned.rstrip(SEPARATORS), re.sub(r"[-_]", ".", um[1])
+    if not name:
+        return cleaned
+    return sanitize(f"{name} - Chapter {pad_chapter(num)}")
+
+
+def build_title(cleaned: str, cfg: dict, url: str = "") -> str:
+    """Site-specific title pattern first, then the generic 'Chapter N' logic."""
+    tp = cfg.get("title_pattern")
+    m = re.match(tp, cleaned) if tp else None
+    if m:
+        return sanitize(f"{m['name'].strip()} - Chapter {pad_chapter(m['num'])}")
+    uc = cfg.get("url_chapter")
+    if uc and not CHAPTER_RE.match(cleaned):   # title has no chapter: read it from the URL
+        um = re.search(uc, url)
+        if um:
+            return sanitize(f"{cleaned} - Chapter {pad_chapter(um[1])}")
+    return normalize_title(cleaned, url)
+
+
+# ---- MangaDex (official API, no browser needed) -----------------------------
+MD_API = "https://api.mangadex.org"
+# MangaDex asks API clients to send an honest, descriptive User-Agent (a spoofed
+# browser one can get blocked).
+API_UA = "manga_dl/1.0 (personal chapter archiver)"
+
+
+def _http_get(url: str, tries: int = 3) -> bytes:
+    req = urllib.request.Request(url, headers={"User-Agent": API_UA, "Accept": "*/*"})
+    for attempt in range(tries):
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                return resp.read()
+        except urllib.error.HTTPError as e:
+            if e.code in (400, 401, 403, 404):   # retrying won't help; show why
+                raise RuntimeError(
+                    f"HTTP {e.code} from {url}\n{e.read()[:300].decode(errors='replace')}") from e
+            if attempt == tries - 1:
+                raise
+            time.sleep(1.5 * (attempt + 1))
+        except Exception:
+            if attempt == tries - 1:
+                raise
+            time.sleep(1.5 * (attempt + 1))
+    raise RuntimeError("unreachable")
+
+
+def _api_json(url: str) -> dict:
+    body = _http_get(url)
+    try:
+        return json.loads(body)
+    except json.JSONDecodeError:
+        raise RuntimeError(
+            f"Expected JSON from {url} but got {len(body)} bytes:\n"
+            f"{body[:300].decode(errors='replace')!r}") from None
+
+
+def mangadex_title(info: dict) -> str:
+    """Build '{manga} - Chapter {NN}' from a /chapter/{id}?includes[]=manga response."""
+    attrs = info["attributes"]
+    manga = ""
+    for rel in info.get("relationships", []):
+        if rel.get("type") == "manga":
+            titles = (rel.get("attributes") or {}).get("title") or {}
+            manga = titles.get("en") or next(iter(titles.values()), "")
+    manga = manga or attrs.get("title") or "MangaDex"
+    num = attrs.get("chapter")
+    if num:
+        return sanitize(f"{manga} - Chapter {pad_chapter(num)}")
+    return sanitize(f"{manga} - {attrs.get('title') or 'Oneshot'}")  # oneshots have no number
+
+
+def download_mangadex(url: str, out_dir: str | Path = ".", debug: bool = False, **_) -> Path:
+    m = re.search(r"/chapter/([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})", url, re.I)
+    if not m:
+        raise ValueError("Couldn't find a chapter id in that MangaDex URL")
+    cid = m[1]
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    info = _api_json(f"{MD_API}/chapter/{cid}?includes%5B%5D=manga")["data"]
+    if info["attributes"].get("externalUrl"):
+        raise RuntimeError("This chapter is hosted externally, so MangaDex has no pages to download.")
+    title = mangadex_title(info)
+
+    server = _api_json(f"{MD_API}/at-home/server/{cid}")
+    base, ch = server["baseUrl"], server["chapter"]
+    files = ch["data"]                      # full quality; "dataSaver" would be smaller
+    width = max(3, len(str(len(files))))
+
+    cbz_path = out_dir / f"{title}.cbz"
+    with zipfile.ZipFile(cbz_path, "w", zipfile.ZIP_STORED) as zf:
+        for i, name in enumerate(files, 1):
+            data = _http_get(f"{base}/data/{ch['hash']}/{name}")
+            zf.writestr(f"{i:0{width}d}.{name.rsplit('.', 1)[-1].lower()}", data)
+            if debug:
+                print(f"page {i}/{len(files)}", file=sys.stderr)
+
+    print(f"{len(files)} pages -> {cbz_path}")
+    return cbz_path
+
+
+HANDLERS = {"mangadex": download_mangadex}
+
+
+# ---- Cloudflare -------------------------------------------------------------
+def _cf_blocked(page) -> bool:
+    try:
+        t = (page.title() or "").lower()
+    except Exception:
+        return True   # mid-navigation: the challenge is probably redirecting
+    return t.startswith("just a moment") or "attention required" in t or "checking your browser" in t
+
+
+def wait_for_cloudflare(page, headed: bool) -> None:
+    """Wait out a Cloudflare 'Just a moment...' check; raise with advice if it won't clear."""
+    if not _cf_blocked(page):
+        return
+    limit = CF_WAIT_HEADED if headed else CF_WAIT_HEADLESS
+    if headed:
+        print("Cloudflare check: tick the box / wait in the browser window...", file=sys.stderr)
+    t0 = time.time()
+    while _cf_blocked(page) and time.time() - t0 < limit:
+        page.wait_for_timeout(1500)
+    if _cf_blocked(page):
+        raise RuntimeError(
+            "Blocked by a Cloudflare check that automation can't pass. Solve it once by hand:\n"
+            "  python manga_dl.py <url> --headed --profile cf_profile\n"
+            "then later runs with  --profile cf_profile  reuse the cleared session.")
+    page.wait_for_timeout(1500)   # let the real page settle after the redirect
+
+
+# ---- main download ----------------------------------------------------------
+def download_chapter(url: str, out_dir: str | Path = ".", headed: bool = False,
+                     debug: bool = False, profile: str | Path | None = None) -> Path:
+    cfg = site_config(url)
+    if cfg.get("handler"):                 # API-based site: no browser needed
+        return HANDLERS[cfg["handler"]](url, out_dir, debug=debug)
+    url = apply_site_query(url, cfg)
+    selector = cfg.get("selector")  # optional CSS selector limiting which images count
+    min_side = 0 if selector else MIN_SIDE
+    dismiss = cfg.get("dismiss") or []
+    paged = cfg.get("paged")
+    eager = bool(cfg.get("eager"))
+    tag = site_tag(url)
+    parts = urlparse(url)
+    referer = f"{parts.scheme}://{parts.netloc}/"
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    net_images: dict[str, tuple[str, bytes]] = {}  # fallback: sniffed responses
+
+    with sync_playwright() as pw:
+        if profile:   # persistent profile keeps cookies (e.g. a solved Cloudflare check)
+            ctx = pw.chromium.launch_persistent_context(
+                str(profile), headless=not headed, user_agent=UA, viewport=VIEWPORT,
+                args=BROWSER_ARGS)
+            browser = None
+            page = ctx.pages[0] if ctx.pages else ctx.new_page()
+        else:
+            browser = pw.chromium.launch(headless=not headed, args=BROWSER_ARGS)
+            ctx = browser.new_context(user_agent=UA, viewport=VIEWPORT)
+            page = ctx.new_page()
+        ctx.add_init_script(HIDE_WEBDRIVER)
+
+        def on_response(resp):
+            try:
+                ctype = resp.headers.get("content-type", "")
+                if ctype.startswith("image/") and resp.status == 200:
+                    body = resp.body()
+                    if len(body) > 20_000:
+                        net_images[resp.url] = (ctype.split("/")[1].replace("jpeg", "jpg"), body)
+            except Exception:
+                pass
+
+        page.on("response", on_response)
+        page.goto(url, wait_until="domcontentloaded", timeout=60_000)
+        page.wait_for_timeout(2000)
+        wait_for_cloudflare(page, headed)
+
+        raw_title = (page.evaluate(cfg["title_js"]) if cfg.get("title_js") else None) \
+            or page.title()
+        title = build_title(clean_title(raw_title, cfg.get("title_strip", [])), cfg, url)
+
+        # key -> (num, y, ext, bytes, sub). Harvest after every tick so virtualized
+        # pages that get unloaded again are still captured.
+        pages: dict[str, tuple[int | None, float, str, bytes, int]] = {}
+        group = cfg.get("group")
+
+        def fetch_item(item: dict) -> tuple[bytes | None, str]:
+            data, ext = None, item["ext"]
+            if item["b64"]:
+                data = base64.b64decode(item["b64"])
+            elif item["src"]:  # in-page read blocked (CORS): download with the referer
+                try:
+                    r = ctx.request.get(item["src"], headers={"Referer": referer})
+                    if r.ok:
+                        data = r.body()
+                        ct = r.headers.get("content-type", "")
+                        if ct.startswith("image/"):
+                            ext = ct.split("/")[1].split(";")[0].replace("jpeg", "jpg")
+                except Exception:
+                    pass
+            return data, ext
+
+        def harvest() -> bool:
+            new = False
+            for item in page.evaluate(JS_COLLECT, [min_side, selector, list(pages), group]):
+                data, ext = fetch_item(item)
+                if data:
+                    num = int(item["num"]) if item["num"] and item["num"].isdigit() else None
+                    pages[item["key"]] = (num, item["y"], ext, data, item.get("sub", 0))
+                    new = True
+            return new
+
+        def close_popups() -> None:
+            if dismiss:
+                try:
+                    page.evaluate(JS_DISMISS, dismiss)
+                except Exception:
+                    pass
+
+        expected, trusted, steps, state = None, False, 0, None
+
+        if paged:
+            # one page per URL: visit 1..N and read the main image each time
+            expected, trusted = page.evaluate(paged["count_js"]), True
+            if not expected:
+                raise RuntimeError("Couldn't read the page count for this chapter.")
+            pat, tmpl = paged["page_url"]
+            sel_tmpl = paged.get("selector_tmpl")
+            for n in range(1, expected + 1):
+                target, hits = re.subn(pat, tmpl.format(n=n), url)
+                if not hits:                    # URL doesn't look like a page URL
+                    if n > 1:
+                        raise RuntimeError(f"Couldn't build the URL of page {n} from {url}")
+                    target = url
+                if target != page.url:          # also fixes a start URL that isn't page 1
+                    page.goto(target, wait_until="domcontentloaded", timeout=60_000)
+                sel = sel_tmpl.format(n=n) if sel_tmpl else selector
+                try:
+                    page.wait_for_function(JS_MAIN_LOADED, arg=sel, timeout=20_000)
+                except Exception:
+                    print(f"page {n}: image didn't load in time", file=sys.stderr)
+                close_popups()
+                got = None
+                for item in page.evaluate(JS_COLLECT, [0, sel, [], None]):
+                    data, ext = fetch_item(item)
+                    if data:
+                        got = (n, float(n), ext, data, 0)
+                        break
+                if got:
+                    pages[f"n{n}"] = got
+                steps = n
+                if debug and (n <= 3 or n % 10 == 0 or n == expected):
+                    print(f"page {n}/{expected} collected={len(pages)}", file=sys.stderr)
+        else:
+            expected_js = cfg.get("expected_js")
+            expected = (page.evaluate(expected_js) if expected_js else None) \
+                or page.evaluate(JS_EXPECTED)
+            trusted = bool(expected)   # reported by the site itself, safe to stop on
+            if not expected:           # DOM count; may grow as lazy pages appear, so not trusted
+                expected = (page.evaluate("s => s ? document.querySelectorAll(s).length : 0",
+                                          selector) or None)
+            close_popups()
+            harvest()  # whatever is rendered before we move
+            stale = 0
+            start = time.time()
+            while time.time() - start < MAX_SECONDS:
+                # wait longer for late loaders while we know pages are still missing
+                limit = SETTLE_PASSES * 2 if trusted and len(pages) < expected else SETTLE_PASSES
+                if stale >= limit:
+                    break
+                if eager and expected and len(pages) >= expected:
+                    break          # every page <img> was in the DOM and is now collected
+                close_popups()
+                state = page.evaluate(JS_SWIPER_NEXT)      # paged reader: flip a slide
+                if state is None:                          # strip reader: scroll instead
+                    state = page.evaluate(JS_SCROLL, SCROLL_FRACTION)
+                    wait_js = JS_VIEWPORT_LOADED
+                else:
+                    wait_js = JS_ACTIVE_LOADED
+                try:
+                    page.wait_for_function(wait_js, timeout=4000)
+                except Exception:
+                    pass
+                time.sleep(SCROLL_PAUSE)
+
+                found_new = harvest()
+                steps += 1
+                if not trusted and expected_js:    # the page may only show its total later
+                    v = page.evaluate(expected_js)
+                    if v:
+                        expected, trusted = v, True
+                if trusted and len(pages) >= expected:
+                    break
+                if debug and (found_new or state["atBottom"] or steps <= 3 or steps % 10 == 0):
+                    print(f"step {steps}: {state['top']:.0f}/{state['height']} pages={len(pages)}"
+                          + (f"/{expected}" if expected else ""), file=sys.stderr)
+                if state["atBottom"] and not found_new:
+                    stale += 1          # at the bottom: give late loaders a few more chances
+                    time.sleep(0.6)
+                else:
+                    stale = 0
+
+            if not pages and selector:  # configured selector matched nothing: try generic
+                print(f"selector {selector!r} matched no pages, retrying generically",
+                      file=sys.stderr)
+                selector, min_side = None, MIN_SIDE
+                harvest()
+
+        if (trusted and expected and len(pages) != expected) or \
+                (not trusted and expected and len(pages) < expected):
+            print(f"WARNING: expected {expected} pages but got {len(pages)}", file=sys.stderr)
+
+        if debug:
+            page.screenshot(path=f"debug_{tag}.png", full_page=False)
+            Path(f"debug_{tag}.html").write_text(page.content(), encoding="utf-8")
+            try:
+                rep = page.evaluate(JS_DESCRIBE)
+            except Exception as e:
+                rep = {"images": [f"describe failed: {e}"], "canvases": [], "overlays": []}
+            lines = [
+                f"url: {url}",
+                f"page title: {page.title()}",
+                f"file title: {title}",
+                f"selector: {selector}  group: {group}  dismiss: {bool(dismiss)}  "
+                f"paged: {bool(paged)}  eager: {eager}",
+                f"collected: {len(pages)}  expected: {expected} (trusted={trusted})  steps: {steps}",
+                f"last scroll state: {state}",
+                "", f"== images ({len(rep['images'])}) ==", *rep["images"],
+                "", f"== canvases ({len(rep['canvases'])}) ==", *rep["canvases"],
+                "", f"== visible overlays/popups ({len(rep['overlays'])}) ==", *rep["overlays"],
+            ]
+            Path(f"debug_{tag}.txt").write_text("\n".join(lines), encoding="utf-8")
+            print(f"debug files: debug_{tag}.txt / .png / .html", file=sys.stderr)
+        if browser:
+            browser.close()
+        else:
+            ctx.close()
+
+    items = list(pages.values())
+    if items and all(i[0] is not None for i in items):
+        items.sort(key=lambda i: i[0])              # sort by page number
+    else:
+        items.sort(key=lambda i: (i[1], i[4]))      # vertical position, then spread order
+    ordered = [(ext, data) for _, _, ext, data, _ in items]
+
+    if not ordered:
+        print("DOM extraction found nothing, using network fallback", file=sys.stderr)
+        ordered = list(net_images.values())
+    if not ordered:
+        raise RuntimeError(
+            f"No pages found. Re-run with --debug and send debug_{tag}.txt / .png / .html "
+            "(Cloudflare challenge? different reader layout?)."
+        )
+
+    cbz_path = out_dir / f"{title}.cbz"
+    width = max(3, len(str(len(ordered))))
+    with zipfile.ZipFile(cbz_path, "w", zipfile.ZIP_STORED) as zf:
+        for i, (ext, data) in enumerate(ordered, 1):
+            zf.writestr(f"{i:0{width}d}.{ext}", data)
+
+    print(f"{len(ordered)} pages -> {cbz_path}")
+    return cbz_path
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="Manga chapter -> .cbz")
+    ap.add_argument("urls", nargs="*", help="chapter URL(s) (prompted if none given)")
+    ap.add_argument("-l", "--list", help="text file with one URL per line ('#' = comment)")
+    ap.add_argument("-o", "--out", default=".", help="output directory")
+    ap.add_argument("--headed", action="store_true",
+                    help="show the browser window (needed to solve a Cloudflare check by hand)")
+    ap.add_argument("--profile", metavar="DIR",
+                    help="keep browser cookies in DIR between runs (reuses a solved Cloudflare check)")
+    ap.add_argument("--debug", action="store_true",
+                    help="print progress; write debug_<domain>.txt/.png/.html per site")
+    ap.add_argument("--sites", action="store_true", help="list supported sites and exit")
+    ap.add_argument("--write-sites", nargs="?", const="supported_sites.json", metavar="FILE",
+                    help="write the supported-site list as JSON (default supported_sites.json) and exit")
+    args = ap.parse_args()
+
+    if args.sites:
+        print(f"{'DOWNLOAD':<11} {'SEARCH':<11} {'MODE':<8} {'SITE':<28} NOTES")
+        for row in supported_sites():
+            st = row["status"]
+            print(f"{st['download']:<11} {st['search']:<11} {row['mode']:<8} "
+                  f"{row['domain']:<28} {row['notes']}")
+        return
+    if args.write_sites:
+        print(f"wrote {write_sites_file(args.write_sites)}")
+        return
+
+    urls = list(args.urls)
+    if args.list:
+        for line in Path(args.list).read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if line and not line.startswith("#"):
+                urls.append(line)
+    if not urls:
+        urls = [input("Chapter link: ").strip()]
+
+    failed = []
+    for n, url in enumerate(urls, 1):
+        if len(urls) > 1:
+            print(f"\n[{n}/{len(urls)}] {url}", file=sys.stderr)
+        try:
+            download_chapter(url, args.out, headed=args.headed, debug=args.debug,
+                             profile=args.profile)
+        except Exception:
+            traceback.print_exc()
+            failed.append(url)
+            if len(urls) == 1:
+                sys.exit(1)
+    if failed:
+        print("\nFailed:\n  " + "\n  ".join(failed), file=sys.stderr)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
