@@ -53,7 +53,7 @@ SITE CONFIG KEYS (META dict below; all optional)
     title_selector       CSS selector of the series title
     description_selector CSS selector of the synopsis (innerText is used, so paragraphs stay)
     genre_selector       CSS selector of the genre/tag <a> elements (one per genre)
-    author_selector / artist_selector / status_selector / year_selector
+    author_selector / artist_selector / status_selector / year_selector / type_selector
     expand               list of CSS selectors to click first ("Read more" buttons)
     series_wait          CSS selector to wait for on the series page (JS-rendered sites)
 
@@ -82,6 +82,9 @@ from manga_dl import DEBUG_DIR, MD_API, _api_json, site_tag, supported_sites
 # ---- tunables ---------------------------------------------------------------
 MIN_SCORE = 0.75        # the matched title must score at least this against the name
 MAX_GENRES = 25
+# A "Type" shown on the series page (Type: Manhwa) that means vertical-scroll reading: "Long Strip"
+# is added to the genres, which makes manga_dl.py write the webtoon reading direction.
+LONG_STRIP_TYPES = {"manhwa", "webtoon"}      # add "manhua" here if you want those treated the same
 MD_RATINGS = ("safe", "suggestive", "erotica", "pornographic")   # MangaDex hides the last two by default
 
 # ---- per-site metadata configs (add / fix sites here) -----------------------
@@ -95,9 +98,12 @@ _MADARA = {
 }
 
 META: dict[str, dict] = {
-    # built from MangaDex's API documentation, not run against it yet
-    "mangadex.org": {"handler": "mangadex", "status": "configured"},
+    # official API
+    "mangadex.org": {"handler": "mangadex", "status": "working"},
     "zazamanga.com": {"status": "guess", **_MADARA},
+    # JSON-LD / og:description are cut off ("No,..."), the full text is in
+    # #description-text (it is only visually clamped until "Show more" is clicked)
+    "asurascans.com": {"status": "working", "description_selector": "#description-text"},
 }
 DEFAULT_META: dict = {"status": "guess"}
 
@@ -122,6 +128,7 @@ class Meta:
     artists: list[str] = field(default_factory=list)
     status: str = ""
     year: str = ""
+    type: str = ""
     url: str = ""
     score: float = 0.0
     error: str = ""
@@ -373,6 +380,19 @@ JS_META = r"""
     if (cands.length && cands[0][1].length >= 40) { d = cands[0][1]; out.how.description = cands[0][0]; }
   }
   if (!d) { for (const n of ['og:description', 'description', 'twitter:description']) { d = meta(n); if (d) { out.how.description = n; break; } } }
+  // a description cut off with "..." (json-ld / og: tags often are): look for the full text on the page,
+  // i.e. the smallest element that starts with the same words and is longer
+  if (d && /(\.\.\.|…)\s*$/.test(d)) {
+    const stem = clean(d).replace(/(\.\.\.|…)\s*$/, '').trim();
+    const prefix = stem.slice(0, 40);
+    let best = '', bestLen = 1e9;
+    for (const el of document.querySelectorAll('p, div, section, article, span')) {
+      if (inChrome(el)) continue;
+      const full = block(el), n = clean(full).length;
+      if (n > stem.length + 3 && n < bestLen && clean(full).startsWith(prefix)) { best = full; bestLen = n; }
+    }
+    if (best) { d = best; out.how.description = (out.how.description || '') + ' + expanded from page'; }
+  }
   out.description = d;
 
   // genres
@@ -399,6 +419,8 @@ JS_META = r"""
   if (st) out.how.status = cfg.status_selector ? 'status_selector' : 'label'; out.status = st;
   let yr = all(cfg.year_selector).map(e => clean(e.textContent))[0] || labelText(/^(year|released?|release (year|date)|published|publication)\s*[:：]?$/i);
   if (yr) out.how.year = cfg.year_selector ? 'year_selector' : 'label'; out.year = yr;
+  let ty = all(cfg.type_selector).map(e => clean(e.textContent))[0] || labelText(/^type\s*[:：]?$/i);
+  if (ty) out.how.type = cfg.type_selector ? 'type_selector' : 'label'; out.type = ty;
   return out;
 }
 """
@@ -409,8 +431,12 @@ STATUS_WORDS = re.compile(r"\b(ongoing|completed?|finished|hiatus|cancell?ed|dro
 def parse_page_meta(raw: dict, fallback_title: str) -> Meta:
     status = (STATUS_WORDS.search(raw.get("status") or "") or [""])[0]
     year = (re.search(r"\b(19|20)\d{2}\b", raw.get("year") or "") or [""])[0]
-    return Meta(name=clean_name(raw.get("title") or fallback_title),
-                genres=clean_list(raw.get("genres"), MAX_GENRES),
+    typ = re.sub(r"[^a-z ]", "", (raw.get("type") or "").lower()).strip()
+    genres = clean_list(raw.get("genres"), MAX_GENRES)
+    if typ in LONG_STRIP_TYPES and not any(g.lower() == "long strip" for g in genres):
+        genres.append("Long Strip")
+    return Meta(name=clean_name(raw.get("title") or fallback_title), type=typ,
+                genres=genres,
                 description=clean_description(raw.get("description") or ""),
                 authors=split_names(raw.get("authors") or []),
                 artists=split_names(raw.get("artists") or []),
@@ -427,9 +453,9 @@ def page_meta(sctx, domain: str, url: str, cfg: dict, args, dbg: MDbg) -> Meta:
             page.wait_for_timeout(700)
         raw = ev(page, JS_META, {k: cfg.get(k) for k in (
             "title_selector", "description_selector", "genre_selector", "author_selector",
-            "artist_selector", "status_selector", "year_selector")})
+            "artist_selector", "status_selector", "year_selector", "type_selector")})
         dbg.log(f"series page: {page.url}  (clicked {clicks} 'more' button(s))")
-        for k in ("title", "description", "genres", "authors", "artists", "status", "year"):
+        for k in ("title", "description", "genres", "authors", "artists", "status", "year", "type"):
             v = raw.get(k)
             dbg.log(f"  {k:<12} <- {raw.get('how', {}).get(k, '(nothing found)'):<22} {str(v)[:160]!r}")
         dbg.snap(page)
@@ -586,6 +612,8 @@ def print_meta(m: Meta) -> None:
         print(f"status: {m.status}")
     if m.year:
         print(f"year: {m.year}")
+    if m.type:
+        print(f"type: {m.type}")
     print(f"source: {m.site}  {m.url}")
 
 

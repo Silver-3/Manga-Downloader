@@ -27,8 +27,8 @@ A manga downloader made using python and indexes 15+ sites
 - weebcenteral.com: working
 - zazamanga.com: working
 
-## Metadata (1/19)
-- asurascans.com: partial
+## Metadata (2/19)
+- asurascans.com: working
 - atsu.moe: unknown
 - bato1.co.uk: unknown
 - coffeemanga.net: unknown

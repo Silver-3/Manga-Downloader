@@ -17,7 +17,7 @@
       "status": {
         "download": "working",
         "search": "working",
-        "metadata": "guess"
+        "metadata": "working"
       },
       "example": "https://asurascans.com/comics/the-hero-cannot-rest-7de80a82/chapter/1",
       "notes": ""
@@ -116,7 +116,7 @@
       "status": {
         "download": "working",
         "search": "working",
-        "metadata": "configured"
+        "metadata": "working"
       },
       "example": "https://mangadex.org/chapter/ae0267af-0785-466b-bb80-fddf2b44abec",
       "notes": "official API, no browser"
