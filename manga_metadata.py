@@ -201,6 +201,17 @@ META: dict[str, dict] = {
         "status": "working", "no_expand": True,
         "author_selector": ".d-cell-small.value.authors a.author",
     },
+    # Vue SPA with CSS-module class names (TitleDetailHeader-module_overview_32fOi): the hash suffix changes
+    # with every site build, so the stable prefix is matched. The generic reader took the site-wide meta
+    # description. The page only has title, author (story + art, one name), summary and an age rating:
+    # no genres, no year, no status field (just an update schedule), so those stay empty.
+    "mangaplus.shueisha.co.jp": {
+        "status": "working", "no_expand": True,
+        "series_wait": "[class*='TitleDetailHeader-module_overview_']",
+        "title_selector": "h1[class*='TitleDetailHeader-module_title_']",
+        "description_selector": "[class*='TitleDetailHeader-module_overview_']",
+        "author_selector": "[class*='TitleDetailHeader-module_author_']",
+    },
     # mobile copy of fanfox.net, never looked up (see also manga_search.py)
     "m.fanfox.net": {"status": "guess", "mirror_of": "fanfox.net"},
     "atsu.moe": {"status": "working", "no_expand": True, "page_json": "mangaPage"},

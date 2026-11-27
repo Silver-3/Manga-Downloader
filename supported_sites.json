@@ -182,7 +182,7 @@
       "status": {
         "download": "working",
         "search": "working",
-        "metadata": "guess"
+        "metadata": "working"
       },
       "example": "https://mangaplus.shueisha.co.jp/viewer/1028732",
       "notes": "free chapters only; ad pages are skipped"
