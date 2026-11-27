@@ -166,7 +166,7 @@
       "mode": "browser",
       "status": {
         "download": "working",
-        "search": "guess"
+        "search": "working"
       },
       "example": "https://mangaplus.shueisha.co.jp/viewer/1028732",
       "notes": "free chapters only; ad pages are skipped"

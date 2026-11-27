@@ -26,7 +26,7 @@ A manga downloader made using python and indexes 15+ sites
 - weebcenteral.com: working
 - zazamanga.com: working
 
-## Searcher (14/18)
+## Searcher (15/18)
 - asurascans.com: working
 - atsu.moe: working
 - bato1.co.uk: working
@@ -41,7 +41,7 @@ A manga downloader made using python and indexes 15+ sites
 - mangago.me: working
 - mangahere.cc: working
 - mangakatana.com: working
-- mangaplus.shueisha.co.jp: broken
+- mangaplus.shueisha.co.jp: working
 - mgeko.cc: broken
 - weebcenteral.com: broken
 - zazamanga.com: broken

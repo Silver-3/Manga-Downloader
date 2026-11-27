@@ -74,6 +74,12 @@ SITE CONFIG KEYS (SEARCH dict below; all optional)
                      list from a JSON endpoint instead of reading links (sites whose page only
                      renders part of the list). {id} = last part of the series URL, {cid} = the
                      chapter's id. Falls back to reading links if the call fails.
+    chapter_rows     {"row": CSS, "link": CSS, "label": CSS, "skip_marker": CSS, "skip_count": N, "href_from": (old, new)}: for sites whose
+                     chapter rows are not links (mangaplus: only a /comments/<id> icon link per row).
+                     The number is read from the row's text, the URL from the row's `link` with
+                     href_from applied (/comments/ -> /viewer/); `label` limits which elements
+                     the number is read from; the row containing `skip_marker` and the next
+                     skip_count-1 rows (the locked "read on the app" rows) are dropped
     mirror_of        domain this site duplicates (skipped unless named with --sites)
     disabled         True = skipped in normal searches (unless named with --sites)
     handler          "mangadex" = official API, no browser
@@ -189,16 +195,29 @@ SEARCH: dict[str, dict] = {
                      "num_selector": "nav.npager button.npager__num",   # fallback if Next disappears
                      "page_delay": 600,
                      "number_from": "text2"},     # "Ch. 21" runs into the title: "Ch. 2170 ..."
-    "mangago.me": {"status": "working", "host": "www.mangago.me",
+    "mangago.me": {"status": "guess", "host": "www.mangago.me",
                    "search": ["/r/l_search/?name={q}"],
                    "chapter_selector": "#chapter_table a",
                    "number_from": "text"},            # hrefs hold a chapter ID, not the number
-    "mangahere.cc": {"status": "working", "host": "www.mangahere.cc",
+    "mangahere.cc": {"status": "guess", "host": "www.mangahere.cc",
                      "search": ["/search?title={q}"], "chapter_selector": "#chapterlist a"},
-    "mangakatana.com": {"status": "working", "search": ["/?search={q}&search_by=book_name"],
+    "mangakatana.com": {"status": "guess", "search": ["/?search={q}&search_by=book_name"],
                         "chapter_selector": "div.chapters a"},   # may redirect straight to the series
-    "mangaplus.shueisha.co.jp": {"status": "guess", "search": ["/search_result?keyword={q}"],
-                                 "bare_numbers": True},
+    "mangaplus.shueisha.co.jp": {"status": "working", "search": ["/search_result?keyword={q}"],
+                                 "bare_numbers": True,
+                                 # rows are <div>s, not links; the only link in a row is the comment icon
+                                 # /comments/<id>, and the same id opens /viewer/<id>. Rows inside the
+                                 # "Read all chapters on the app!" banner (<a class=...separator>) are the
+                                 # locked ones, so they are skipped.
+                                 "chapter_rows": {"row": 'div[class*="ChapterListItem-module_chapterListItem"]',
+                                                  "link": 'a[href*="/comments/"]',
+                                                  "label": 'p[class*="_name_"], p[class*="_title_"]',
+                                                  # the "Read all chapters on the app!" banner sits in
+                                                  # the first locked row (#007); #034 right after it is
+                                                  # locked too (chapters 8-33 are not in the page)
+                                                  "skip_marker": 'a[class*="ChapterList-module_separator"]',
+                                                  "skip_count": 2,
+                                                  "href_from": ("/comments/", "/viewer/")}},
     "mgeko.cc": {"status": "guess", "host": "www.mgeko.cc", "search": ["/search/?search={q}"],
                  "chapters_url": (r"/?$", "/all-chapters/")},
     "weebcentral.com": {"status": "guess", "search": ["/search?text={q}"],
@@ -253,6 +272,26 @@ JS_CHAPTER_LINKS = r"""
                               return t.join(' ').replace(/\\s+/g, ' ').trim().slice(0, 120); })(),
               sig: anc.slice(1).map(nm).join(' < ')};
     });
+}
+"""
+
+# Chapter rows that are not links themselves (mangaplus). One entry per row, shaped like
+# JS_CHAPTER_LINKS entries so parse_chapters can take them.
+JS_CHAPTER_ROWS = r"""
+(c) => {
+  let rows = [...document.querySelectorAll(c.row)];
+  if (c.skip_marker) {            // locked rows: the one holding the marker + the next skip_count-1
+    const i = rows.findIndex(r => r.querySelector(c.skip_marker));
+    if (i >= 0) rows = rows.filter((r, j) => j < i || j >= i + (c.skip_count || 1));
+  }
+  return rows.map(r => {
+    const a = r.querySelector(c.link);
+    if (!a || !a.href) return null;
+    // only the label elements (not the comment count: "Chapter 31" + "31" would read as 3131)
+    const text = (c.label ? [...r.querySelectorAll(c.label)].map(e => e.textContent) : [r.textContent])
+      .join(' ').replace(/\s+/g, ' ').trim().slice(0, 120);
+    return {href: a.href, text: text, title: '', text2: text, sig: 'rows'};
+  }).filter(Boolean);
 }
 """
 
@@ -979,7 +1018,14 @@ def get_chapters(page, url: str, cfg: dict, args, dbg: Dbg) -> list[Chapter]:
             dbg.log(f"page size set to {ps['value']}")
         except Exception as e:
             dbg.log(f"page size select failed: {type(e).__name__}")
-    if cfg.get("next_selector"):
+    if cfg.get("chapter_rows"):
+        cr = cfg["chapter_rows"]
+        raw = ev(page, JS_CHAPTER_ROWS, cr)
+        hf = cr.get("href_from")
+        if hf:
+            for r in raw:
+                r["href"] = r["href"].replace(hf[0], hf[1], 1)
+    elif cfg.get("next_selector"):
         raw = collect_pages(page, cfg, dbg, args.headed)
     elif cfg.get("virtual_list"):
         raw = collect_virtual(page, cfg, dbg)
