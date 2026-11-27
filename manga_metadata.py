@@ -56,6 +56,10 @@ SITE CONFIG KEYS (META dict below; all optional)
     author_selector / artist_selector / status_selector / year_selector / type_selector
     expand               list of CSS selectors to click first ("Read more" buttons)
     series_wait          CSS selector to wait for on the series page (JS-rendered sites)
+    no_expand            True = never click "more" buttons (they navigate away on some sites)
+    page_json            name of a window.<name> object holding the series data (read instead of the
+                         HTML; fields: title, synopsis, genres[{name}], authors[{name,type}], status,
+                         type, released)
 
 USING IT FROM OTHER SCRIPTS
     from manga_metadata import fetch_all, merge
@@ -104,6 +108,9 @@ META: dict[str, dict] = {
     # JSON-LD / og:description are cut off ("No,..."), the full text is in
     # #description-text (it is only visually clamped until "Show more" is clicked)
     "asurascans.com": {"status": "working", "description_selector": "#description-text"},
+    # SPA: the whole series is embedded as `window.mangaPage = {"mangaPage": {...}}`. Its "Show more"
+    # style buttons are router links that open /recommendations, so nothing is clicked here.
+    "atsu.moe": {"status": "working", "no_expand": True, "page_json": "mangaPage"},
 }
 DEFAULT_META: dict = {"status": "guess"}
 
@@ -294,6 +301,27 @@ JS_EXPAND_META = r"""
 }
 """
 
+# Reads series data embedded as window.<name> (name or name.sub), e.g. atsu.moe's window.mangaPage.
+JS_PAGE_JSON = r"""
+(name) => {
+  let d = window[name];
+  if (d && d[name]) d = d[name];
+  if (!d || typeof d !== 'object') return null;
+  const names = (a) => (a || []).map(x => typeof x === 'string' ? x : (x && x.name) || '').filter(Boolean);
+  const people = (t) => names((d.authors || []).filter(x => (x.type || '').toLowerCase() === t));
+  let year = '';
+  if (typeof d.released === 'number') year = String(new Date(d.released).getUTCFullYear());
+  else if (d.released) year = String(d.released);
+  const how = {};
+  const out = {title: d.title || d.englishTitle || '', description: d.synopsis || d.description || '',
+               genres: names(d.genres), authors: people('author'), artists: people('artist'),
+               status: d.status || '', year: year, type: d.type || '', how: how};
+  for (const k of ['title', 'description', 'genres', 'authors', 'artists', 'status', 'year', 'type'])
+    if (out[k] && out[k].length) how[k] = 'window.' + name;
+  return out;
+}
+"""
+
 # Reads the series page. cfg = the site's selectors. "how" says where each field came from.
 JS_META = r"""
 (cfg) => {
@@ -448,12 +476,20 @@ def page_meta(sctx, domain: str, url: str, cfg: dict, args, dbg: MDbg) -> Meta:
     page = sctx.new_page()
     try:
         load(page, url, args.headed, cfg.get("series_wait"))
-        clicks = ev(page, JS_EXPAND_META, cfg.get("expand") or [])
-        if clicks:
-            page.wait_for_timeout(700)
-        raw = ev(page, JS_META, {k: cfg.get(k) for k in (
+        raw = None
+        if cfg.get("page_json"):
+            raw = ev(page, JS_PAGE_JSON, cfg["page_json"])
+            if not raw:
+                dbg.log(f"window.{cfg['page_json']} not found, using the generic reader")
+        clicks = 0
+        if not raw and not cfg.get("no_expand"):
+            clicks = ev(page, JS_EXPAND_META, cfg.get("expand") or [])
+            if clicks:
+                page.wait_for_timeout(700)
+        if not raw:
+            raw = ev(page, JS_META, {k: cfg.get(k) for k in (
             "title_selector", "description_selector", "genre_selector", "author_selector",
-            "artist_selector", "status_selector", "year_selector", "type_selector")})
+                "artist_selector", "status_selector", "year_selector", "type_selector")})
         dbg.log(f"series page: {page.url}  (clicked {clicks} 'more' button(s))")
         for k in ("title", "description", "genres", "authors", "artists", "status", "year", "type"):
             v = raw.get(k)
