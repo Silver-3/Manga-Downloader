@@ -65,6 +65,9 @@ SITE CONFIG KEYS (SEARCH dict below; all optional)
     challenge_selector  CSS selector of a "verify you're human" popup. With --headed the run waits
                      (up to 5 min) for you to solve it; headless it stops and says so
     series_wait      CSS selector to wait for on the series page
+    virtual_list     CSS selector of a windowed ("virtualized") chapter list that only keeps the rows near
+                     the viewport in the DOM (mangadot: 49 of 162 rows at a time). The page is scrolled
+                     through the list and the rows are collected as they render
     number_from      "text" or "href": where to read the chapter number (default: text, then href)
     bare_numbers     chapter links whose text is just "12" or "#12" count too
     chapters_api     {"url": "/api/...{id}", "chapter_url": "/read/{id}/{cid}"}: fetch the full chapter
@@ -170,7 +173,13 @@ SEARCH: dict[str, dict] = {
     "mangacherri.com": {"status": "working", "search": ["/search?q={q}"],
                         "chapter_selector": "a.cherri-chapter-row",   # not the "You may also love" cards
                         "number_from": "text"},                        # hrefs are /read/<id>, not numbers
-    "mangadot.net": {"status": "guess", "search": ["/search?q={q}", "/search?keyword={q}"]},
+    "mangadot.net": {"status": "working", "search": ["/search?search={q}"],
+                     # one row per chapter *version* (several scanlators); the link is an empty overlay
+                     # <a data-row-link aria-label="Ch. 6.2: Chapter 6.2 (English, Group)">, and the
+                     # /chapter/<id> hrefs are database ids, not chapter numbers
+                     "chapter_selector": "a[data-row-link]",
+                     "virtual_list": "[data-virtual-list]",   # only ~49 of 162 rows exist at once
+                     "number_from": "text"},
     "mangafire.to": {"status": "guess", "search": ["/filter?keyword={q}"]},
     "mangago.me": {"status": "guess", "host": "www.mangago.me",
                    "search": ["/r/l_search/?name={q}"],
@@ -205,10 +214,13 @@ JS_LINKS = r"""
     const img = a.querySelector('img');
     const h = a.querySelector('h1,h2,h3,h4,h5,.title,[class*=title]');
     const clean = (s) => (s || '').replace(/\s+/g, ' ').trim().slice(0, 200);
+    // titles in their own element (mangadot: <span data-tl-en>Reincarnator</span>), so the
+    // badge / rating / chapter count glued onto the card text don't hurt the match
+    const tl = [...a.querySelectorAll('[data-tl-en], [data-tl-show]')].map(e => clean(e.textContent));
     return {
       href: a.href,
       texts: [clean(a.textContent), clean(a.title), clean(a.getAttribute('aria-label')),
-              img ? clean(img.alt) : '', h ? clean(h.textContent) : ''].filter(Boolean),
+              img ? clean(img.alt) : '', h ? clean(h.textContent) : '', ...tl].filter(Boolean),
       nav: !!a.closest('header, nav, footer'),
     };
   })
@@ -858,6 +870,46 @@ def collect_pages(page, cfg: dict, dbg: Dbg, headed: bool = False, max_pages: in
     return raw
 
 
+JS_VLIST_INFO = r"""
+(sel) => {
+  const c = document.querySelector(sel);
+  if (!c) return null;
+  const r = c.getBoundingClientRect();
+  const item = c.querySelector('[aria-setsize]');
+  return {top: r.top + window.scrollY, height: Math.max(r.height, c.scrollHeight || 0),
+          total: item ? parseInt(item.getAttribute('aria-setsize'), 10) || 0 : 0,
+          vh: window.innerHeight};
+}
+"""
+
+
+def collect_virtual(page, cfg: dict, dbg: Dbg) -> list[dict]:
+    """Chapter links from a windowed list: scroll through it in steps, merging what renders."""
+    sel, csel = cfg["virtual_list"], cfg.get("chapter_selector")
+    info = ev(page, JS_VLIST_INFO, sel)
+    if not info:
+        dbg.log(f"virtual list {sel!r} not found; reading the links that are on the page")
+        return ev(page, JS_CHAPTER_LINKS, csel)
+    seen: dict[str, dict] = {}
+    step = max(300, int(info["vh"] * 0.5))        # rows render a few screens either side, so this is safe
+    y, steps = max(0, info["top"] - info["vh"] * 0.2), 0
+    while steps < 400:
+        page.evaluate("y => window.scrollTo(0, y)", y)
+        page.wait_for_timeout(cfg.get("scroll_delay", 250))
+        for r in ev(page, JS_CHAPTER_LINKS, csel):
+            seen.setdefault(r["href"], r)
+        info = ev(page, JS_VLIST_INFO, sel) or info          # height can settle as rows are measured
+        steps += 1
+        if y >= info["top"] + info["height"]:
+            break
+        y += step
+    dbg.log(f"virtual list: {steps} scroll steps, {len(seen)} rows read"
+            + (f" (list says {info['total']} items)" if info["total"] else ""))
+    if info["total"] and len(seen) < info["total"]:
+        dbg.warning = f"chapter list has {info['total']} items but only {len(seen)} were read"
+    return list(seen.values())
+
+
 def get_chapters(page, url: str, cfg: dict, args, dbg: Dbg) -> list[Chapter]:
     cu = cfg.get("chapters_url")
     target = re.sub(cu[0], cu[1], url) if cu else url
@@ -910,6 +962,8 @@ def get_chapters(page, url: str, cfg: dict, args, dbg: Dbg) -> list[Chapter]:
             dbg.log(f"page size select failed: {type(e).__name__}")
     if cfg.get("next_selector"):
         raw = collect_pages(page, cfg, dbg, args.headed)
+    elif cfg.get("virtual_list"):
+        raw = collect_virtual(page, cfg, dbg)
     else:
         raw = ev(page, JS_CHAPTER_LINKS, cfg.get("chapter_selector"))
     chapters, notes = parse_chapters(raw, cfg)

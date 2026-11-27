@@ -116,7 +116,7 @@
       "mode": "browser",
       "status": {
         "download": "working",
-        "search": "guess"
+        "search": "working"
       },
       "example": "https://mangadot.net/chapter/3245830",
       "notes": "?source=user is added automatically"
