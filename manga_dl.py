@@ -15,6 +15,10 @@ USAGE
 
 OPTIONS
     -o, --out DIR      where the .cbz files go (default: current directory)
+    --series-info F    series info JSON from manga_metadata.py --json: every .cbz gets a ComicInfo.xml
+                       (series, chapter number, summary, genres, reading direction). Long-strip
+                       series get WEBTOON_MANGA instead of YesAndRightToLeft (see the constants)
+    --number N         chapter number for that ComicInfo.xml (default: read from the file name)
     -l, --list FILE    read URLs from a text file as well as the command line
     --debug            print progress and write debug/debug_<domain>.txt / .png / .html
                        (send the .txt when a site misbehaves; it is small and has
@@ -83,6 +87,7 @@ import sys
 import time
 import traceback
 import urllib.request
+import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
@@ -341,27 +346,39 @@ def _search_status(domain: str) -> str:
     return site_cfg(domain).get("status", "guess")
 
 
+def _metadata_status(domain: str) -> str:
+    """manga_metadata.py's status for a domain (lazy import, same reason as _search_status)."""
+    try:
+        from manga_metadata import site_meta_status
+    except Exception:
+        return "unknown"
+    return site_meta_status(domain)
+
+
 def supported_sites() -> list[dict]:
     """Every known site as a plain dict (the same shape supported_sites.json uses).
-    status is {"download": ..., "search": ...}."""
+    status is {"download": ..., "search": ..., "metadata": ...}."""
     out = []
     for domain in sorted(set(SITES) | set(SITE_INFO)):
         cfg, info = SITES.get(domain, {}), SITE_INFO.get(domain, {})
         mode = "api" if cfg.get("handler") else "paged" if cfg.get("paged") else "browser"
         out.append({"domain": domain, "mode": mode,
                     "status": {"download": info.get("status", "guess"),
-                               "search": _search_status(domain)},
+                               "search": _search_status(domain),
+                               "metadata": _metadata_status(domain)},
                     "example": info.get("example"), "notes": info.get("notes", "")})
     return out
 
 
 def site_status(url: str, kind: str = "download") -> str:
     """'working' / 'configured' / 'guess' / 'blocked', or 'generic' for unlisted sites.
-    kind is "download" (this script) or "search" (manga_search.py)."""
+    kind is "download" (this script), "search" (manga_search.py) or "metadata" (manga_metadata.py)."""
     host = _host(url)
     if host in SITES or host in SITE_INFO:
         if kind == "search":
             return _search_status(host)
+        if kind == "metadata":
+            return _metadata_status(host)
         return SITE_INFO.get(host, {}).get("status", "guess")
     return "generic"
 
@@ -376,14 +393,15 @@ def write_sites_file(path: str | Path = "supported_sites.json") -> Path:
     path = Path(path)
     payload = {"generated_by": "manga_dl.py --write-sites",
                "updated": time.strftime("%Y-%m-%d"),
-               "status_note": "status.download = manga_dl.py, status.search = manga_search.py",
+               "status_note": "status.download = manga_dl.py, status.search = manga_search.py, "
+                              "status.metadata = manga_metadata.py",
                "status_meaning": {
                    "working": "confirmed by a real run",
                    "configured": "built from a debug file, not re-run yet",
                    "guess": "layout never seen; generic logic + guesses",
                    "blocked": "Cloudflare; needs --headed --profile once",
                    "generic": "(not listed) unlisted sites use the generic logic",
-                   "unknown": "(search only) manga_search.py could not be loaded"},
+                   "unknown": "(search/metadata only) that script could not be loaded"},
                "sites": supported_sites()}
     path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     return path
@@ -650,6 +668,92 @@ def build_title(cleaned: str, cfg: dict, url: str = "") -> str:
         if um:
             return sanitize(f"{cleaned} - Chapter {pad_chapter(um[1])}")
     return normalize_title(cleaned, url)
+
+
+# ---- ComicInfo.xml (series info inside each .cbz; Komga / Kavita read it) ------------------------
+# The "Manga" field is also the reading direction. ComicInfo's schema only knows Unknown / No / Yes /
+# YesAndRightToLeft, so a long-strip series (webtoon) can't be flagged "webtoon" with a standard
+# value: it gets WEBTOON_MANGA instead. "No" is schema-valid (left to right; in Komga you then set
+# the series to WEBTOON once in its own settings). Change it to "YesAndWebtoon" to try that code:
+# a reader that doesn't know it may ignore the whole ComicInfo.xml, so test with one file first.
+MANGA_RTL = "YesAndRightToLeft"
+WEBTOON_MANGA = "No"
+LONG_STRIP_GENRES = {"long strip", "webtoon"}      # genre names (lower case) meaning "vertical scroll"
+LANGUAGE_ISO = ""                                  # e.g. "en" to add <LanguageISO>; empty = leave out
+
+
+def chapter_number_text(num: str | None) -> str:
+    """'01' -> '1', '12.50' -> '12.5', '' / None -> ''."""
+    if not num:
+        return ""
+    m = re.match(r"\s*(\d+)(?:[.,-](\d+))?", str(num))
+    if not m:
+        return ""
+    whole, frac = str(int(m[1])), (m[2] or "").rstrip("0")
+    return f"{whole}.{frac}" if frac else whole
+
+
+def is_long_strip(genres: list[str]) -> bool:
+    return any(g.strip().lower() in LONG_STRIP_GENRES for g in genres)
+
+
+def load_series_info(path: str | Path) -> dict:
+    """Series info written by manga_metadata.py --json (uses its "merged" entry) or a flat dict."""
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    return data.get("merged", data) if isinstance(data, dict) else {}
+
+
+def comicinfo_xml(info: dict, number: str | None = None, series: str = "") -> bytes:
+    """ComicInfo.xml bytes for one chapter. `info` keys: name, genres (list), description,
+    authors (list), artists (list), year. Empty values are left out."""
+    def clean(t) -> str:
+        return re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", str(t or "")).strip()
+
+    genres = [clean(g) for g in info.get("genres") or [] if clean(g)]
+    year = clean(info.get("year"))
+    root = ET.Element("ComicInfo", {"xmlns:xsd": "http://www.w3.org/2001/XMLSchema",
+                                    "xmlns:xsi": "http://www.w3.org/2001/XMLSchema-instance"})
+    fields = [
+        ("Series", clean(info.get("name")) or clean(series)),
+        ("Number", chapter_number_text(number)),
+        ("Summary", clean(info.get("description"))),
+        ("Genre", ", ".join(genres)),
+        ("Writer", ", ".join(clean(a) for a in info.get("authors") or [] if clean(a))),
+        ("Penciller", ", ".join(clean(a) for a in info.get("artists") or [] if clean(a))),
+        ("Year", year if re.fullmatch(r"\d{4}", year) else ""),
+        ("LanguageISO", LANGUAGE_ISO),
+        ("Manga", WEBTOON_MANGA if is_long_strip(genres) else MANGA_RTL),
+    ]
+    for tag, value in fields:
+        if value:
+            ET.SubElement(root, tag).text = value
+    ET.indent(root, space="  ")
+    return b'<?xml version="1.0" encoding="utf-8"?>\n' + ET.tostring(root, encoding="utf-8") + b"\n"
+
+
+def add_comicinfo(cbz_path: str | Path, info: dict, number: str | None = None) -> bool:
+    """Put a ComicInfo.xml into an existing .cbz (replacing an old one). The chapter number comes
+    from `number`, else from the file name ('... - Chapter 01.cbz'). False if there is no info."""
+    cbz_path = Path(cbz_path)
+    if not info or not (info.get("name") or info.get("description") or info.get("genres")):
+        return False
+    m = re.search(r"Chapter\s+(\d+(?:\.\d+)?)\s*$", cbz_path.stem, re.I)
+    series = cbz_path.stem[:m.start()].rstrip(SEPARATORS) if m else cbz_path.stem
+    xml = comicinfo_xml(info, number or (m[1] if m else ""), series)
+    with zipfile.ZipFile(cbz_path) as zf:
+        had_old = "ComicInfo.xml" in zf.namelist()
+    if not had_old:
+        with zipfile.ZipFile(cbz_path, "a", zipfile.ZIP_STORED) as zf:
+            zf.writestr("ComicInfo.xml", xml)
+        return True
+    tmp = cbz_path.with_suffix(".cbz.tmp")
+    with zipfile.ZipFile(cbz_path) as src, zipfile.ZipFile(tmp, "w", zipfile.ZIP_STORED) as dst:
+        for item in src.infolist():
+            if item.filename != "ComicInfo.xml":
+                dst.writestr(item, src.read(item.filename))
+        dst.writestr("ComicInfo.xml", xml)
+    tmp.replace(cbz_path)
+    return True
 
 
 # ---- MangaDex (official API, no browser needed) -----------------------------
@@ -1022,21 +1126,33 @@ def main() -> None:
                     help="keep browser cookies in DIR between runs (reuses a solved Cloudflare check)")
     ap.add_argument("--debug", action="store_true",
                     help="print progress; write debug/debug_<domain>.txt/.png/.html per site")
+    ap.add_argument("--series-info", metavar="FILE",
+                    help="series info JSON from manga_metadata.py --json: a ComicInfo.xml built from it "
+                         "(series, summary, genres, reading direction) is added to every .cbz")
+    ap.add_argument("--number", metavar="N",
+                    help="chapter number for ComicInfo.xml (default: read from the file name)")
     ap.add_argument("--sites", action="store_true", help="list supported sites and exit")
     ap.add_argument("--write-sites", nargs="?", const="supported_sites.json", metavar="FILE",
                     help="write the supported-site list as JSON (default supported_sites.json) and exit")
     args = ap.parse_args()
 
     if args.sites:
-        print(f"{'DOWNLOAD':<11} {'SEARCH':<11} {'MODE':<8} {'SITE':<28} NOTES")
+        print(f"{'DOWNLOAD':<11} {'SEARCH':<11} {'METADATA':<11} {'MODE':<8} {'SITE':<28} NOTES")
         for row in supported_sites():
             st = row["status"]
-            print(f"{st['download']:<11} {st['search']:<11} {row['mode']:<8} "
+            print(f"{st['download']:<11} {st['search']:<11} {st['metadata']:<11} {row['mode']:<8} "
                   f"{row['domain']:<28} {row['notes']}")
         return
     if args.write_sites:
         print(f"wrote {write_sites_file(args.write_sites)}")
         return
+
+    info = {}
+    if args.series_info:
+        try:
+            info = load_series_info(args.series_info)
+        except Exception as e:
+            print(f"--series-info: could not read {args.series_info}: {e}", file=sys.stderr)
 
     urls = list(args.urls)
     if args.list:
@@ -1052,8 +1168,14 @@ def main() -> None:
         if len(urls) > 1:
             print(f"\n[{n}/{len(urls)}] {url}", file=sys.stderr)
         try:
-            download_chapter(url, args.out, headed=args.headed, debug=args.debug,
-                             profile=args.profile)
+            cbz = download_chapter(url, args.out, headed=args.headed, debug=args.debug,
+                                   profile=args.profile)
+            if info:
+                try:
+                    if add_comicinfo(cbz, info, args.number if len(urls) == 1 else None):
+                        print(f"ComicInfo.xml added to {Path(cbz).name}")
+                except Exception as e:      # the chapter itself is fine; only the info is missing
+                    print(f"ComicInfo.xml not added: {e}", file=sys.stderr)
         except Exception:
             traceback.print_exc()
             failed.append(url)

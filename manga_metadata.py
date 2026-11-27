@@ -1,0 +1,669 @@
+#!/usr/bin/env python3
+r"""
+manga_metadata.py - look up a series' info (name, genres, description, ...) on the sites
+manga_dl.py supports and print it
+
+QUICK START (same setup as manga_dl.py / manga_search.py; keep the three files in one folder)
+    python manga_metadata.py "Colorist" --sites mangadex,mangafire
+
+USAGE
+    python manga_metadata.py NAME [--sites a,b] [--url SERIES_URL] [--stop-after N]
+                             [--json FILE] [--comicinfo [FILE]] [--debug]
+
+OUTPUT (one block per site that had the series)
+    name: Colorist
+    genres: Monsters, Action, Long Strip, Martial Arts, ...
+    description: A world that's stained black. ...
+    author: ... / artist: ... / status: ... / year: ...      (only when the site shows them)
+    source: mangadex.org  https://mangadex.org/title/...
+    Sites with no match / errors are reported on stderr.
+
+OPTIONS
+    --sites a,b         only these sites (substring match, commas and spaces both work:
+                        --sites mangadex, mangafire). Default: every site, MangaDex first, and
+                        the search stops at the first site that has usable info.
+    --url URL           read a series page you already have (needs no search). With --sites it is
+                        tried after those sites; alone it is the only source.
+    --stop-after N      stop once N sites gave usable info (name + genres or description).
+                        Default 1 without --sites, 0 (= all the named sites) with --sites.
+    --json FILE         write every block plus a "merged" entry (first non-empty value of each
+                        field, in site order). manga_dl.py --series-info FILE reads this file.
+    --comicinfo [FILE]  also write the merged info as a ComicInfo.xml (default ./ComicInfo.xml)
+    --min-score X       how close a result title must be to the name, 0-1 (default 0.75; stricter
+                        than manga_search.py because a wrong series would put wrong info in your files)
+    --headed / --profile DIR / --chrome / --cdp URL / --launch / --no-launch / --browser-path
+                        same as manga_search.py
+    --debug             write debug/debug_meta_<domain>.txt (+ .png/.html of the series page)
+
+SITES
+    mangadex.org    official API: tags (all of them: genre, theme, format), description, authors
+    everything else the series page is read with generic logic: JSON-LD / og: tags, "Genres:" style
+                    labels, genre links. Every site starts as status "guess" until you have run it.
+
+TUNING A SITE (same loop as manga_search.py)
+    1. python manga_metadata.py "series you know is there" --sites SITE --debug
+    2. Open debug/debug_meta_SITE.txt: it shows what each field was read from. A wrong or empty field
+       means the generic guess missed; put a CSS selector in META["SITE"] (below) and re-run.
+    3. When the output is right, set that site's "status" to "working" (shown as status.metadata in
+       supported_sites.json; regenerate it with  python manga_dl.py --write-sites).
+
+SITE CONFIG KEYS (META dict below; all optional)
+    status               "working" / "configured" / "guess" / "blocked"
+    handler              "mangadex" = official API, no browser
+    title_selector       CSS selector of the series title
+    description_selector CSS selector of the synopsis (innerText is used, so paragraphs stay)
+    genre_selector       CSS selector of the genre/tag <a> elements (one per genre)
+    author_selector / artist_selector / status_selector / year_selector
+    expand               list of CSS selectors to click first ("Read more" buttons)
+    series_wait          CSS selector to wait for on the series page (JS-rendered sites)
+
+USING IT FROM OTHER SCRIPTS
+    from manga_metadata import fetch_all, merge
+    metas = fetch_all("Colorist", sites=["mangadex.org"])          # list of Meta
+    info = merge(metas)                                            # dict, ready for manga_dl.comicinfo_xml
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+import time
+import traceback
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from urllib.parse import quote, urlparse
+
+from manga_dl import DEBUG_DIR, MD_API, _api_json, site_tag, supported_sites
+
+# manga_search (and with it playwright) is only needed for sites that use a browser; it is
+# imported lazily so `--sites mangadex` works with nothing but the standard library.
+
+# ---- tunables ---------------------------------------------------------------
+MIN_SCORE = 0.75        # the matched title must score at least this against the name
+MAX_GENRES = 25
+MD_RATINGS = ("safe", "suggestive", "erotica", "pornographic")   # MangaDex hides the last two by default
+
+# ---- per-site metadata configs (add / fix sites here) -----------------------
+# Madara (WordPress) theme: the same markup on every Madara site
+_MADARA = {
+    "title_selector": ".post-title h1",
+    "description_selector": ".description-summary .summary__content",
+    "genre_selector": ".genres-content a",
+    "author_selector": ".author-content a",
+    "artist_selector": ".artist-content a",
+}
+
+META: dict[str, dict] = {
+    # built from MangaDex's API documentation, not run against it yet
+    "mangadex.org": {"handler": "mangadex", "status": "configured"},
+    "zazamanga.com": {"status": "guess", **_MADARA},
+}
+DEFAULT_META: dict = {"status": "guess"}
+
+
+def meta_cfg(domain: str) -> dict:
+    return META.get(domain, DEFAULT_META)
+
+
+def site_meta_status(domain: str) -> str:
+    """The status.metadata value in supported_sites.json."""
+    return meta_cfg(domain).get("status", "guess")
+
+
+# ---- data -------------------------------------------------------------------
+@dataclass
+class Meta:
+    site: str = ""
+    name: str = ""
+    genres: list[str] = field(default_factory=list)
+    description: str = ""
+    authors: list[str] = field(default_factory=list)
+    artists: list[str] = field(default_factory=list)
+    status: str = ""
+    year: str = ""
+    url: str = ""
+    score: float = 0.0
+    error: str = ""
+    seconds: float = 0.0
+
+    def usable(self) -> bool:
+        return bool(self.name and (self.genres or self.description) and not self.error)
+
+
+class MDbg:
+    """Debug notes for one site; written to debug/debug_meta_<tag>.txt when --debug is on."""
+
+    def __init__(self, on: bool, tag: str):
+        self.on, self.tag, self.lines = on, tag, []
+
+    def log(self, *a) -> None:
+        self.lines.append(" ".join(str(x) for x in a))
+
+    def snap(self, page) -> None:
+        if not self.on:
+            return
+        try:
+            DEBUG_DIR.mkdir(exist_ok=True)
+            page.screenshot(path=str(DEBUG_DIR / f"debug_meta_{self.tag}.png"), full_page=False)
+            (DEBUG_DIR / f"debug_meta_{self.tag}.html").write_text(page.content(), encoding="utf-8")
+        except Exception as e:
+            self.log(f"snapshot failed: {e}")
+
+    def save(self) -> None:
+        if self.on:
+            DEBUG_DIR.mkdir(exist_ok=True)
+            (DEBUG_DIR / f"debug_meta_{self.tag}.txt").write_text("\n".join(self.lines), encoding="utf-8")
+            print(f"  debug files: {DEBUG_DIR}/debug_meta_{self.tag}.txt (+ .png/.html)", file=sys.stderr)
+
+
+# ---- text cleanup -----------------------------------------------------------
+_SEP_LINE = re.compile(r"^\s*(?:-{3,}|\*{3,}|_{3,}|={3,})\s*$", re.M)
+
+
+def clean_description(text: str, markdown: bool = False) -> str:
+    """Tidy a synopsis: no trailing 'show more' / site boilerplate, paragraphs kept."""
+    text = (text or "").replace("\r", "")
+    if markdown:                      # MangaDex: after a '---' line come links, other languages, etc.
+        text = _SEP_LINE.split(text, maxsplit=1)[0]
+        text = re.sub(r"\*\*(.+?)\*\*|__(.+?)__", lambda m: m[1] or m[2], text)
+    text = re.sub(r"^\s*(?:synopsis|description|summary|plot|overview)\s*[:\-]?\s*\n?", "", text, flags=re.I)
+    text = re.sub(r"\s*(?:\.\.\.|…)?\s*(?:read|show|view|see)\s+(?:more|less)\s*$", "", text, flags=re.I)
+    text = "\n".join(line.strip() for line in text.split("\n"))
+    return re.sub(r"\n{3,}", "\n\n", text).strip()
+
+
+def clean_name(name: str, site: str = "") -> str:
+    name = re.sub(r"\s+", " ", name or "").strip()
+    name = re.sub(r"^\s*read\s+", "", name, flags=re.I)
+    name = re.sub(r"\s*[|\-–—]\s*[^|\-–—]*(?:manga|manhwa|manhua|read|online|scans?|\.\w{2,3})[^|\-–—]*$", "",
+                  name, flags=re.I) if re.search(r"\s[|\-–—]\s", name) else name
+    name = re.sub(r"\s*\((?:manga|manhwa|manhua|webtoon|official)\)\s*$", "", name, flags=re.I)
+    return name.strip()
+
+
+def clean_list(items, limit: int = 0, max_len: int = 40) -> list[str]:
+    seen, out = set(), []
+    for x in items or []:
+        x = re.sub(r"\s+", " ", str(x or "")).strip(" ,;/|•·")
+        if not x or len(x) > max_len or x.lower() in seen or x.lower() in {"genres", "genre", "tags", "tag"}:
+            continue
+        seen.add(x.lower())
+        out.append(x)
+    return out[:limit] if limit else out
+
+
+def split_names(items: list[str]) -> list[str]:
+    """['A, B', 'C'] -> ['A', 'B', 'C'] (sites that glue several authors into one element)."""
+    out: list[str] = []
+    for it in items or []:
+        out += [p for p in re.split(r"\s*[,;/&]\s*|\s+and\s+", it) if p.strip()]
+    return clean_list(out)
+
+
+# ---- MangaDex (official API) ------------------------------------------------
+def _md_url_params() -> str:
+    return "includes%5B%5D=author&includes%5B%5D=artist&" + "&".join(
+        f"contentRating%5B%5D={r}" for r in MD_RATINGS)
+
+
+def md_to_meta(m: dict, domain: str = "mangadex.org") -> Meta:
+    a = m["attributes"]
+    titles = a.get("title") or {}
+    name = titles.get("en") or next(
+        (v for alt in a.get("altTitles", []) for k, v in alt.items() if k == "en"), "") or next(
+        iter(titles.values()), "")
+    descs = a.get("description") or {}
+    desc = descs.get("en") or next(iter(descs.values()), "")
+    tags = [(t["attributes"]["name"].get("en") or next(iter(t["attributes"]["name"].values()), ""))
+            for t in a.get("tags", [])]
+    rel = lambda kind: [r["attributes"]["name"] for r in m.get("relationships", [])
+                        if r.get("type") == kind and r.get("attributes", {}).get("name")]
+    return Meta(site=domain, name=name, genres=clean_list(tags, MAX_GENRES),
+                description=clean_description(desc, markdown=True),
+                authors=clean_list(rel("author")), artists=clean_list(rel("artist")),
+                status=(a.get("status") or "").replace("_", " "),
+                year=str(a.get("year") or ""), url=f"https://mangadex.org/title/{m['id']}")
+
+
+def md_search(query: str, min_score: float, dbg: MDbg) -> Meta | None:
+    from difflib import SequenceMatcher
+
+    def score(q: str, t: str) -> float:       # same scoring as manga_search.score
+        norm = lambda s: re.sub(r"\s+", " ", re.sub(r"[^a-z0-9]+", " ", s.lower())).strip()
+        q, t = norm(q), norm(t)
+        if not q or not t:
+            return 0.0
+        if q == t:
+            return 1.0
+        if all(w in set(t.split()) for w in q.split()):
+            return 0.75 + 0.25 * min(1.0, len(q) / len(t))
+        return 0.9 * SequenceMatcher(None, q, t).ratio()
+
+    url = f"{MD_API}/manga?title={quote(query)}&limit=10&order%5Brelevance%5D=desc&{_md_url_params()}"
+    dbg.log(f"api: {url}")
+    best, best_sc = None, 0.0
+    for m in _api_json(url)["data"]:
+        a = m["attributes"]
+        names = list((a.get("title") or {}).values()) + [v for alt in a.get("altTitles", [])
+                                                         for v in alt.values()]
+        sc = max((score(query, n) for n in names), default=0.0)
+        dbg.log(f"  {sc:.2f} | {(a.get('title') or {}).get('en') or names[:1]} | {m['id']}")
+        if sc > best_sc:
+            best, best_sc = m, sc
+    if best is None or best_sc < min_score:
+        return None
+    meta = md_to_meta(best)
+    meta.score = round(best_sc, 3)
+    return meta
+
+
+def md_by_url(url: str) -> Meta:
+    m = re.search(r"/title/([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})", url, re.I)
+    if not m:
+        raise ValueError("no MangaDex title id in that URL")
+    data = _api_json(f"{MD_API}/manga/{m[1]}?{_md_url_params()}")["data"]
+    meta = md_to_meta(data)
+    meta.score = 1.0
+    return meta
+
+
+# ---- browser sites ----------------------------------------------------------
+# Clicks "Read more" style buttons (never real links, which would navigate away).
+JS_EXPAND_META = r"""
+(sels) => {
+  let n = 0;
+  const click = (el) => { const r = el.getBoundingClientRect(); if (r.width > 0 && r.height > 0) { el.click(); n++; } };
+  for (const s of sels || []) { try { document.querySelectorAll(s).forEach(click); } catch (e) {} }
+  const re = /^(read|show|view|see)\s+more$|^more$|^expand$|^\.\.\.\s*more$/i;
+  for (const el of document.querySelectorAll('button, [role=button], summary, a, span, div')) {
+    const t = (el.textContent || '').trim();
+    if (t.length > 20 || !re.test(t) || el.children.length > 1) continue;
+    const href = el.getAttribute('href');
+    if (href && href !== '#' && !href.startsWith('javascript')) continue;
+    click(el);
+  }
+  return n;
+}
+"""
+
+# Reads the series page. cfg = the site's selectors. "how" says where each field came from.
+JS_META = r"""
+(cfg) => {
+  const clean = (s) => (s || '').replace(/\s+/g, ' ').trim();
+  const block = (e) => ((e && (e.innerText || e.textContent)) || '')
+      .replace(/\r/g, '').replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+  const all = (s) => { try { return s ? [...document.querySelectorAll(s)] : []; } catch (e) { return []; } };
+  const meta = (n) => { const e = document.querySelector(`meta[property="${n}"], meta[name="${n}"]`);
+                        return e ? clean(e.getAttribute('content')) : ''; };
+  const inChrome = (e) => !!e.closest('header, nav, footer');
+  const uniq = (a) => [...new Set(a.map(clean).filter(Boolean))];
+  const out = {title: '', description: '', genres: [], authors: [], artists: [], status: '', year: '', how: {}};
+
+  // JSON-LD (some sites describe the series there)
+  const ld = [];
+  for (const s of document.querySelectorAll('script[type="application/ld+json"]')) {
+    try { const j = JSON.parse(s.textContent);
+          (Array.isArray(j) ? j : (j['@graph'] || [j])).forEach(x => x && typeof x === 'object' && ld.push(x));
+    } catch (e) {}
+  }
+  const item = ld.find(x => /Book|Comic|CreativeWork|Series|Manga|Periodical/i.test([].concat(x['@type'] || []).join(' '))) || null;
+  const ldNames = (v) => uniq([].concat(v || []).map(x => typeof x === 'string' ? x : (x && x.name) || ''));
+
+  // "Genres: A B C" / <dt>Genres</dt><dd>...</dd>: find a short label, then the values next to it
+  const LABEL_TAGS = 'dt, th, td, strong, b, label, h2, h3, h4, h5, h6, span, div, p, li';
+  const labelBox = (re) => {
+    for (const el of document.querySelectorAll(LABEL_TAGS)) {
+      const own = clean(el.textContent);
+      if (own.length > 28 || !re.test(own) || inChrome(el)) continue;
+      const cands = [el.nextElementSibling, el.parentElement].filter(Boolean);
+      const infos = cands.map(c => ({el: c, links: [...c.querySelectorAll('a')].filter(a => !el.contains(a)),
+                                     text: clean(c.textContent).replace(own, '').replace(/^[:：\s]+/, '').trim()}))
+                         .filter(i => i.text && i.text.length <= 500);
+      if (!infos.length) continue;
+      const sib = infos[0].el === el.nextElementSibling ? infos[0] : null;
+      const pick = (sib && (sib.links.length >= 2 || !infos[1] || !infos[1].links.length)) ? sib : infos[infos.length - 1];
+      return pick;
+    }
+    return null;
+  };
+  const labelText = (re) => { const b = labelBox(re); return b ? b.text : ''; };
+  const labelLinks = (re) => { const b = labelBox(re); return b ? b.links.map(a => clean(a.textContent)) : []; };
+
+  const groupLinks = (hrefRe) => {            // biggest run of sibling links whose href looks like a genre page
+    const groups = [new Map(), new Map()];
+    for (const a of document.querySelectorAll('a[href]')) {
+      if (inChrome(a) || !hrefRe.test(a.getAttribute('href') || '')) continue;
+      const t = clean(a.textContent);
+      if (!t || t.length > 30) continue;
+      [a.parentElement, a.parentElement && a.parentElement.parentElement].forEach((k, i) => {
+        if (!k) return;
+        if (!groups[i].has(k)) groups[i].set(k, []);
+        groups[i].get(k).push(t);
+      });
+    }
+    let best = [];
+    for (const g of groups) for (const v of g.values()) if (v.length > best.length && v.length <= 20) best = v;
+    return best;
+  };
+
+  // title
+  let t = '';
+  if (cfg.title_selector) { t = clean((all(cfg.title_selector)[0] || {}).textContent); if (t) out.how.title = 'title_selector'; }
+  if (!t && item && item.name) { t = clean(item.name); out.how.title = 'json-ld'; }
+  if (!t) { const h = [...document.querySelectorAll('h1')].find(h => !inChrome(h) && clean(h.textContent)); if (h) { t = clean(h.textContent); out.how.title = 'h1'; } }
+  if (!t) { t = meta('og:title'); if (t) out.how.title = 'og:title'; }
+  out.title = t;
+
+  // description: configured selector, else the longest of json-ld / labelled block, else the meta tags
+  let d = '';
+  if (cfg.description_selector) { d = block(all(cfg.description_selector)[0]); if (d) out.how.description = 'description_selector'; }
+  if (!d) {
+    const cands = [];
+    if (item && item.description) cands.push(['json-ld', String(item.description)]);
+    const hb = [...document.querySelectorAll('h1,h2,h3,h4,h5,h6,strong,b,div,span,p')].find(el =>
+      !inChrome(el) && clean(el.textContent).length <= 30 &&
+      /^(synopsis|description|summary|plot|story|overview|about( this (series|manga|manhwa|manhua|comic))?)\s*[:：]?$/i.test(clean(el.textContent)));
+    if (hb) {
+      const sib = hb.nextElementSibling, par = hb.parentElement;
+      const s1 = block(sib), s2 = par ? block(par).replace(clean(hb.textContent), '').trim() : '';
+      cands.push(['heading', s1.length >= 40 ? s1 : s2]);
+    }
+    cands.sort((a, b) => b[1].length - a[1].length);
+    if (cands.length && cands[0][1].length >= 40) { d = cands[0][1]; out.how.description = cands[0][0]; }
+  }
+  if (!d) { for (const n of ['og:description', 'description', 'twitter:description']) { d = meta(n); if (d) { out.how.description = n; break; } } }
+  out.description = d;
+
+  // genres
+  let g = all(cfg.genre_selector).map(e => clean(e.textContent));
+  if (g.length) out.how.genres = 'genre_selector';
+  if (!g.length && item && item.genre) { g = ldNames(item.genre); if (g.length) out.how.genres = 'json-ld'; }
+  if (!g.length) { g = labelLinks(/^(genres?|tags?|categories|category)\s*[:：]?$/i); if (g.length) out.how.genres = 'label links'; }
+  if (!g.length) { g = groupLinks(/(genres?|tags?|categor(?:y|ies))(?:[\/=_-]|$)/i); if (g.length) out.how.genres = 'genre links'; }
+  if (!g.length) { const tx = labelText(/^(genres?|tags?|categories)\s*[:：]?$/i); if (tx) { g = tx.split(/\s*[,/|•·]\s*/); out.how.genres = 'label text'; } }
+  out.genres = g;
+
+  // people, status, year
+  const people = (sel, ldv, re, how) => {
+    let v = all(sel).map(e => clean(e.textContent));
+    if (v.length) { out.how[how] = sel; return v; }
+    v = ldNames(ldv); if (v.length) { out.how[how] = 'json-ld'; return v; }
+    v = labelLinks(re); if (v.length) { out.how[how] = 'label links'; return v; }
+    const tx = labelText(re); if (tx) { out.how[how] = 'label text'; return [tx]; }
+    return [];
+  };
+  out.authors = people(cfg.author_selector, item && item.author, /^(authors?|writers?|story( by)?|original story|mangaka|created by)\s*[:：]?$/i, 'authors');
+  out.artists = people(cfg.artist_selector, item && item.illustrator, /^(artists?|art( by)?|illustrators?|artwork)\s*[:：]?$/i, 'artists');
+  let st = all(cfg.status_selector).map(e => clean(e.textContent))[0] || labelText(/^status\s*[:：]?$/i);
+  if (st) out.how.status = cfg.status_selector ? 'status_selector' : 'label'; out.status = st;
+  let yr = all(cfg.year_selector).map(e => clean(e.textContent))[0] || labelText(/^(year|released?|release (year|date)|published|publication)\s*[:：]?$/i);
+  if (yr) out.how.year = cfg.year_selector ? 'year_selector' : 'label'; out.year = yr;
+  return out;
+}
+"""
+
+STATUS_WORDS = re.compile(r"\b(ongoing|completed?|finished|hiatus|cancell?ed|dropped|releasing|publishing)\b", re.I)
+
+
+def parse_page_meta(raw: dict, fallback_title: str) -> Meta:
+    status = (STATUS_WORDS.search(raw.get("status") or "") or [""])[0]
+    year = (re.search(r"\b(19|20)\d{2}\b", raw.get("year") or "") or [""])[0]
+    return Meta(name=clean_name(raw.get("title") or fallback_title),
+                genres=clean_list(raw.get("genres"), MAX_GENRES),
+                description=clean_description(raw.get("description") or ""),
+                authors=split_names(raw.get("authors") or []),
+                artists=split_names(raw.get("artists") or []),
+                status=status.lower(), year=year)
+
+
+def page_meta(sctx, domain: str, url: str, cfg: dict, args, dbg: MDbg) -> Meta:
+    from manga_search import ev, load
+    page = sctx.new_page()
+    try:
+        load(page, url, args.headed, cfg.get("series_wait"))
+        clicks = ev(page, JS_EXPAND_META, cfg.get("expand") or [])
+        if clicks:
+            page.wait_for_timeout(700)
+        raw = ev(page, JS_META, {k: cfg.get(k) for k in (
+            "title_selector", "description_selector", "genre_selector", "author_selector",
+            "artist_selector", "status_selector", "year_selector")})
+        dbg.log(f"series page: {page.url}  (clicked {clicks} 'more' button(s))")
+        for k in ("title", "description", "genres", "authors", "artists", "status", "year"):
+            v = raw.get(k)
+            dbg.log(f"  {k:<12} <- {raw.get('how', {}).get(k, '(nothing found)'):<22} {str(v)[:160]!r}")
+        dbg.snap(page)
+    finally:
+        page.close()
+    m = parse_page_meta(raw, "")
+    m.url = url
+    return m
+
+
+def browser_site(sctx, domain: str, query: str, url: str | None, cfg: dict, args, dbg: MDbg) -> Meta:
+    """Search `domain` for `query` (or take `url` as the series page) and read the series page."""
+    score = 1.0
+    title = ""
+    if not url:
+        from manga_search import run_site
+        res = run_site(sctx, domain, query, args)         # series_per_site=0: no chapter lists
+        if res.error:
+            raise RuntimeError(res.error)
+        if not res.series:
+            return Meta(site=domain)
+        url, score, title = res.series[0].url, res.series[0].score, res.series[0].title
+        dbg.log(f"search matched {title!r} ({score:.2f}) {url}")
+    m = page_meta(sctx, domain, url, cfg, args, dbg)
+    m.site, m.score = domain, round(score, 3)
+    m.name = m.name or clean_name(title)
+    return m
+
+
+# ---- driver -----------------------------------------------------------------
+def _host(url: str) -> str:
+    return urlparse(url).netloc.lower().removeprefix("www.")
+
+
+def _ordered_domains(names: str | None, include_mirrors: bool) -> list[str]:
+    from manga_search import select_sites
+    doms = select_sites(names, include_mirrors)
+    return sorted(doms, key=lambda d: (not meta_cfg(d).get("handler"), d))   # API sites first
+
+
+def fetch_all(query: str, sites: list[str] | None = None, urls: list[str] | None = None, *,
+              stop_after: int | None = None, min_score: float = MIN_SCORE, headed: bool = False,
+              debug: bool = False, profile: str | None = None, chrome: bool = False,
+              cdp: str | None = None, launch: bool = False, browser_path: str | None = None,
+              no_launch: bool = False, include_mirrors: bool = False) -> list[Meta]:
+    """One Meta per site tried (named in `sites`, default every site), then one per URL in `urls`.
+    Stops early once `stop_after` of them have usable info (default: 1 without `sites`, else all)."""
+    jobs: list[tuple[str, str | None]] = []            # (domain, series url or None)
+    if sites or not urls:
+        known = [r["domain"] for r in supported_sites()]
+        if sites and all(s in known for s in sites):
+            doms = list(sites)
+        else:
+            doms = _ordered_domains(",".join(sites) if sites else None, include_mirrors)
+        jobs += [(d, None) for d in doms]
+    jobs += [(_host(u), u) for u in urls or []]
+    if stop_after is None:
+        stop_after = 0 if (sites or urls) else 1
+
+    args = argparse.Namespace(headed=headed, debug=debug, profile=profile, min_score=min_score,
+                         max_results=1, series_per_site=0, links=False, chrome=chrome, cdp=cdp,
+                         launch=launch, browser_path=browser_path, no_launch=no_launch,
+                         site_timeout=240)
+    results: list[Meta] = []
+    state = {"pw": None, "browser": None, "ctx": None, "proc": None}
+
+    def need_browser(domain: str) -> bool:
+        return not meta_cfg(domain).get("handler")
+
+    def ensure_browser(domain: str):
+        """Start playwright (once) and the shared browser, unless this site launches its own."""
+        from playwright.sync_api import sync_playwright
+        from manga_search import launch_for_cdp, open_browser, site_cfg
+        if state["pw"] is None:
+            state["pw"] = sync_playwright().start()
+            if launch and not cdp:
+                state["proc"], args.cdp = launch_for_cdp(args)
+        explicit = bool(args.cdp or args.launch or args.no_launch)
+        if state["ctx"] is None and (explicit or not site_cfg(domain).get("launch")):
+            state["browser"], state["ctx"] = open_browser(state["pw"], args)
+
+    try:
+        for i, (domain, url) in enumerate(jobs, 1):
+            cfg = meta_cfg(domain)
+            print(f"[{i}/{len(jobs)}] {domain} ...", file=sys.stderr, flush=True)
+            dbg = MDbg(debug, site_tag("https://" + domain))
+            t0 = time.time()
+            meta = Meta(site=domain)
+            try:
+                if cfg.get("handler") == "mangadex":
+                    meta = (md_by_url(url) if url else md_search(query, min_score, dbg)) or Meta(site=domain)
+                else:
+                    ensure_browser(domain)
+                    from manga_search import site_context
+                    with site_context(state["pw"], state["ctx"], domain, args) as sctx:
+                        meta = browser_site(sctx, domain, query, url, cfg, args, dbg)
+                if url and not meta.url:
+                    meta.url = url
+                meta.site = domain
+                if meta.name and not url and meta.score < min_score:
+                    meta = Meta(site=domain)
+            except Exception as e:
+                first = (str(e).splitlines() or [""])[0]
+                meta = Meta(site=domain, error=f"{type(e).__name__}: {first}"[:220])
+                dbg.log(traceback.format_exc())
+            meta.seconds = round(time.time() - t0, 1)
+            dbg.save()
+            tail = meta.error or ("usable" if meta.usable() else "found, but no genres/description read"
+                                  if meta.name else "not found")
+            print(f"      {tail}  ({meta.seconds:.0f}s)", file=sys.stderr)
+            results.append(meta)
+            got = sum(1 for r in results if r.usable())
+            if stop_after and got >= stop_after and i < len(jobs):
+                print(f"      {got} site(s) gave usable info - stopping "
+                      f"({len(jobs) - i} not searched; --stop-after 0 tries all)", file=sys.stderr)
+                break
+    finally:
+        try:
+            if state["browser"] or state["ctx"]:
+                (state["browser"] or state["ctx"]).close()
+        except Exception:
+            pass
+        if state["pw"]:
+            try:
+                state["pw"].stop()
+            except Exception:
+                pass
+        if state["proc"]:
+            state["proc"].terminate()
+    return results
+
+
+def merge(metas: list[Meta]) -> dict:
+    """One dict from several sites: for each field the first non-empty value, usable sites first."""
+    order = [m for m in metas if m.usable()] + [m for m in metas if m.name and not m.usable()]
+    if not order:
+        return {}
+    pick = lambda f: next((getattr(m, f) for m in order if getattr(m, f)), type(getattr(order[0], f))())
+    return {"name": order[0].name, "genres": pick("genres"), "description": pick("description"),
+            "authors": pick("authors"), "artists": pick("artists"), "status": pick("status"),
+            "year": pick("year"), "site": order[0].site, "url": order[0].url,
+            "sources": [m.site for m in order]}
+
+
+def print_meta(m: Meta) -> None:
+    print(f"name: {m.name}")
+    print(f"genres: {', '.join(m.genres)}")
+    print(f"description: {m.description}")
+    if m.authors:
+        print(f"author: {', '.join(m.authors)}")
+    if m.artists:
+        print(f"artist: {', '.join(m.artists)}")
+    if m.status:
+        print(f"status: {m.status}")
+    if m.year:
+        print(f"year: {m.year}")
+    print(f"source: {m.site}  {m.url}")
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="Look up series info (name, genres, description) on the supported sites")
+    ap.add_argument("query", nargs="*", help="series name (prompted if omitted and no --url)")
+    ap.add_argument("--sites", nargs="+", metavar="SITE",
+                    help="only these sites (substring match); commas and spaces both work")
+    ap.add_argument("--url", action="append", metavar="URL", help="a series page to read (repeatable)")
+    ap.add_argument("--stop-after", type=int, metavar="N",
+                    help="stop once N sites gave usable info (default 1 without --sites, else 0 = all)")
+    ap.add_argument("--json", metavar="FILE", help="write every result + a merged entry as JSON")
+    ap.add_argument("--comicinfo", nargs="?", const="ComicInfo.xml", metavar="FILE",
+                    help="also write the merged info as a ComicInfo.xml (default ./ComicInfo.xml)")
+    ap.add_argument("--min-score", type=float, default=MIN_SCORE)
+    ap.add_argument("--include-mirrors", action="store_true")
+    ap.add_argument("--headed", action="store_true")
+    ap.add_argument("--profile", metavar="DIR")
+    ap.add_argument("--chrome", action="store_true")
+    ap.add_argument("--cdp", metavar="URL")
+    ap.add_argument("--launch", action="store_true")
+    ap.add_argument("--no-launch", action="store_true")
+    ap.add_argument("--browser-path", metavar="EXE")
+    ap.add_argument("--debug", action="store_true")
+    args = ap.parse_args()
+
+    names = [s for part in (args.sites or []) for s in part.split(",") if s.strip()]
+    sites = [s.strip().lower() for s in names] or None
+    query = " ".join(args.query).strip()
+    if not query and not args.url:
+        query = input("Series name: ").strip()
+    if not query and not args.url:
+        sys.exit("No series name given.")
+
+    if sites:                       # --sites mangadex, mangafire -> domains; say which names matched nothing
+        known = [r["domain"] for r in supported_sites()]
+        doms = []                        # keep the order the user gave: it decides which site wins a merge
+        for s in sites:
+            doms += [d for d in known if s in d and d not in doms]
+        bad = [s for s in sites if not any(s in d for d in known)]
+        if bad:
+            print(f"unknown site(s): {', '.join(bad)}  (see: python manga_dl.py --sites)", file=sys.stderr)
+        if not doms:
+            sys.exit(1)
+        sites = doms
+
+    metas = fetch_all(query, sites, args.url, stop_after=args.stop_after, min_score=args.min_score,
+                      headed=args.headed, debug=args.debug, profile=args.profile, chrome=args.chrome,
+                      cdp=args.cdp, launch=args.launch, browser_path=args.browser_path,
+                      no_launch=args.no_launch, include_mirrors=args.include_mirrors)
+
+    shown = [m for m in metas if m.name and not m.error]
+    for n, m in enumerate(shown):
+        if n:
+            print()
+        print_meta(m)
+    missing = [m.site for m in metas if not m.name and not m.error]
+    errors = [m for m in metas if m.error]
+    if missing:
+        print("\nNot found on: " + ", ".join(missing), file=sys.stderr)
+    for m in errors:
+        print(f"{m.site}: {m.error}", file=sys.stderr)
+    if any(site_meta_status(m.site) == "guess" for m in shown):
+        print("\n[guess] = this site's metadata config isn't confirmed yet; if a field looks wrong run with "
+              "--debug (see the docstring: TUNING A SITE).", file=sys.stderr)
+
+    merged = merge(metas)
+    if args.json:
+        Path(args.json).write_text(json.dumps({"query": query, "sites": [asdict(m) for m in metas],
+                                               "merged": merged}, indent=2, ensure_ascii=False) + "\n",
+                                   encoding="utf-8")
+        print(f"\nwrote {args.json}", file=sys.stderr)
+    if args.comicinfo and merged:
+        from manga_dl import comicinfo_xml
+        Path(args.comicinfo).write_bytes(comicinfo_xml(merged, "1"))
+        print(f"wrote {args.comicinfo} (chapter number 1: edit <Number>)", file=sys.stderr)
+    sys.exit(0 if merged else 1)
+
+
+if __name__ == "__main__":
+    main()

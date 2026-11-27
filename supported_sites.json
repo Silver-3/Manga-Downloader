@@ -1,14 +1,14 @@
 {
   "generated_by": "manga_dl.py --write-sites",
-  "updated": "2026-11-27",
-  "status_note": "status.download = manga_dl.py, status.search = manga_search.py",
+  "updated": "2026-11-28",
+  "status_note": "status.download = manga_dl.py, status.search = manga_search.py, status.metadata = manga_metadata.py",
   "status_meaning": {
     "working": "confirmed by a real run",
     "configured": "built from a debug file, not re-run yet",
     "guess": "layout never seen; generic logic + guesses",
     "blocked": "Cloudflare; needs --headed --profile once",
     "generic": "(not listed) unlisted sites use the generic logic",
-    "unknown": "(search only) manga_search.py could not be loaded"
+    "unknown": "(search/metadata only) that script could not be loaded"
   },
   "sites": [
     {
@@ -16,7 +16,8 @@
       "mode": "browser",
       "status": {
         "download": "working",
-        "search": "working"
+        "search": "working",
+        "metadata": "guess"
       },
       "example": "https://asurascans.com/comics/the-hero-cannot-rest-7de80a82/chapter/1",
       "notes": ""
@@ -26,7 +27,8 @@
       "mode": "browser",
       "status": {
         "download": "working",
-        "search": "working"
+        "search": "working",
+        "metadata": "guess"
       },
       "example": "https://atsu.moe/read/BwlMh/sP6nVF",
       "notes": ""
@@ -36,7 +38,8 @@
       "mode": "browser",
       "status": {
         "download": "working",
-        "search": "working"
+        "search": "working",
+        "metadata": "guess"
       },
       "example": "https://bato1.co.uk/read/the-demon-maid-only-wants-to-be-bullied-by-the-villainess/chapter-1",
       "notes": "login popups are auto-closed"
@@ -46,7 +49,8 @@
       "mode": "browser",
       "status": {
         "download": "working",
-        "search": "working"
+        "search": "working",
+        "metadata": "guess"
       },
       "example": "https://coffeemanga.net/manga/nazbt5hgqf9mtrv/chapter-1/",
       "notes": "standard Madara reader"
@@ -56,7 +60,8 @@
       "mode": "browser",
       "status": {
         "download": "working",
-        "search": "working"
+        "search": "working",
+        "metadata": "guess"
       },
       "example": "https://comix.to/title/l9vj2-the-demon-king-overrun-by-heroes/6024431-chapter-1",
       "notes": ""
@@ -66,7 +71,8 @@
       "mode": "browser",
       "status": {
         "download": "working",
-        "search": "working"
+        "search": "working",
+        "metadata": "guess"
       },
       "example": "https://fanfox.net/manga/the_lazy_prince_becomes_a_genius/c001/1.html",
       "notes": "scroll-strip reader; page count from imagecount"
@@ -76,7 +82,8 @@
       "mode": "paged",
       "status": {
         "download": "working",
-        "search": "guess"
+        "search": "guess",
+        "metadata": "guess"
       },
       "example": "https://m.fanfox.net/manga/regression_of_the_third_prince/c001/1.html",
       "notes": "one page per URL"
@@ -86,7 +93,8 @@
       "mode": "browser",
       "status": {
         "download": "working",
-        "search": "working"
+        "search": "working",
+        "metadata": "guess"
       },
       "example": "https://mangaball.com/chapter-detail/6b09110ece5f5d78ec6d36cc",
       "notes": ""
@@ -96,7 +104,8 @@
       "mode": "browser",
       "status": {
         "download": "working",
-        "search": "working"
+        "search": "working",
+        "metadata": "guess"
       },
       "example": "https://mangacherri.com/read/48356",
       "notes": ""
@@ -106,7 +115,8 @@
       "mode": "api",
       "status": {
         "download": "working",
-        "search": "working"
+        "search": "working",
+        "metadata": "configured"
       },
       "example": "https://mangadex.org/chapter/ae0267af-0785-466b-bb80-fddf2b44abec",
       "notes": "official API, no browser"
@@ -116,7 +126,8 @@
       "mode": "browser",
       "status": {
         "download": "working",
-        "search": "working"
+        "search": "working",
+        "metadata": "guess"
       },
       "example": "https://mangadot.net/chapter/3245830",
       "notes": "?source=user is added automatically"
@@ -126,7 +137,8 @@
       "mode": "browser",
       "status": {
         "download": "working",
-        "search": "working"
+        "search": "working",
+        "metadata": "guess"
       },
       "example": "https://mangafire.to/title/xjl3-seraph-of-the-end/chapter/7556773",
       "notes": ""
@@ -136,7 +148,8 @@
       "mode": "paged",
       "status": {
         "download": "working",
-        "search": "guess"
+        "search": "guess",
+        "metadata": "guess"
       },
       "example": "https://www.mangago.me/read-manga/the_hunter_s_gonna_lay_low/uu/br_chapter-262519/pg-1/",
       "notes": "one page per URL (pg-N); count from total_pages"
@@ -146,7 +159,8 @@
       "mode": "paged",
       "status": {
         "download": "working",
-        "search": "guess"
+        "search": "guess",
+        "metadata": "guess"
       },
       "example": "https://www.mangahere.cc/manga/zeikin_de_katta_hon/c001/1.html",
       "notes": "one page per URL"
@@ -156,7 +170,8 @@
       "mode": "browser",
       "status": {
         "download": "working",
-        "search": "guess"
+        "search": "guess",
+        "metadata": "guess"
       },
       "example": "https://mangakatana.com/manga/three-sisters-in-love-with-you.27495/c1",
       "notes": ""
@@ -166,7 +181,8 @@
       "mode": "browser",
       "status": {
         "download": "working",
-        "search": "working"
+        "search": "working",
+        "metadata": "guess"
       },
       "example": "https://mangaplus.shueisha.co.jp/viewer/1028732",
       "notes": "free chapters only; ad pages are skipped"
@@ -176,7 +192,8 @@
       "mode": "browser",
       "status": {
         "download": "working",
-        "search": "working"
+        "search": "working",
+        "metadata": "guess"
       },
       "example": "https://www.mgeko.cc/reader/en/bg73-the-demon-king-overrun-by-heroes-chapter-1-eng-li/",
       "notes": ""
@@ -186,7 +203,8 @@
       "mode": "browser",
       "status": {
         "download": "working",
-        "search": "working"
+        "search": "working",
+        "metadata": "guess"
       },
       "example": "https://toonkotsu.com/title/fbyayo-tensei-shitara-sainou-ga-atta-ken-isekai-itte-mo-doryoku-suru/1842221-chapter-1-1/1",
       "notes": "Cloudflare; uses cf_profile by default (first time: add --headed to solve the check). Paged reader: pages flipped with ArrowRight"
@@ -196,7 +214,8 @@
       "mode": "browser",
       "status": {
         "download": "working",
-        "search": "working"
+        "search": "working",
+        "metadata": "guess"
       },
       "example": "https://weebcentral.com/chapters/01J76XZ7ZXH126VP07DVA1A0VR",
       "notes": ""
@@ -206,7 +225,8 @@
       "mode": "browser",
       "status": {
         "download": "working",
-        "search": "working"
+        "search": "working",
+        "metadata": "guess"
       },
       "example": "https://www.zazamanga.com/manga/after-ten-millennia-in-hell/chapter-1",
       "notes": ""

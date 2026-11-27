@@ -27,6 +27,28 @@ A manga downloader made using python and indexes 15+ sites
 - weebcenteral.com: working
 - zazamanga.com: working
 
+## Metadata (1/19)
+- asurascans.com: partial
+- atsu.moe: unknown
+- bato1.co.uk: unknown
+- coffeemanga.net: unknown
+- comix.to: unknown
+- fanfox.net: unknown
+- mangaball.com: unknown
+- mangacherri.com: unknown
+- mangadex.org: working
+- mangadot.net: unknown
+- mangafire.to: unknown
+- mangago.me: unknown
+- mangahere.cc: unknown
+- mangakatana.com: unknown
+- mangaplus.shueisha.co.jp: unknown
+- mgeko.cc: unknown
+- toonkotsu.com: unknown
+- weebcenteral.com: unknown
+- zazamanga.com: unknown
+
+
 ## Searcher (19/19)
 - asurascans.com: working
 - atsu.moe: working

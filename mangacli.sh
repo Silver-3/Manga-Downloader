@@ -15,6 +15,11 @@
 #   SEARCH_ARGS  extra flags for manga_search.py    e.g. SEARCH_ARGS="--stop-after 0"
 #   DL_ARGS      extra flags for manga_dl.py        e.g. DL_ARGS="--profile cf_profile"
 #   JOBS         chapters downloaded in parallel    (default: 3)
+#   COMICINFO    0 = don't add ComicInfo.xml to the .cbz files   (default: 1)
+#   META_ARGS    extra flags for manga_metadata.py  e.g. META_ARGS="--min-score 0.6"
+#
+# ComicInfo.xml (series name, summary, genres, reading direction) comes from manga_metadata.py:
+# MangaDex first, then the source you picked. Needs manga_metadata.py next to this file.
 
 if (( BASH_VERSINFO[0] < 4 )); then
   echo "mangacli.sh needs bash 4 or newer." >&2
@@ -45,6 +50,8 @@ DL_DIR="${DL_DIR:-./downloads}"
 SEARCH_ARGS="${SEARCH_ARGS:-}"
 JOBS="${JOBS:-3}"
 DL_ARGS="${DL_ARGS:-}"
+COMICINFO="${COMICINFO:-1}"
+META_ARGS="${META_ARGS:-}"
 
 for f in manga_dl.py manga_search.py; do
   [[ -f $f ]] || { echo "Missing $f next to mangacli.sh" >&2; exit 1; }
@@ -54,6 +61,7 @@ BOLD=$'\e[1m'; DIM=$'\e[2m'; RED=$'\e[31m'; GRN=$'\e[32m'; YEL=$'\e[33m'
 CYN=$'\e[36m'; REV=$'\e[7m'; RST=$'\e[0m'
 
 JSON=""
+METAJSON=""
 LOGTMP=""
 PID=()
 cleanup() {
@@ -62,6 +70,7 @@ cleanup() {
   printf '\e[?25h'
   [[ -n $LOGTMP ]] && rm -rf "$LOGTMP"
   [[ -n $JSON ]] && rm -f "$JSON"
+  [[ -n $METAJSON ]] && rm -f "$METAJSON"
 }
 trap cleanup EXIT
 trap 'echo; exit 130' INT TERM
@@ -134,9 +143,9 @@ if [[ ! -s $JSON ]]; then
   exit 1
 fi
 
-SRC_CNT=(); SRC_DOM=(); SRC_TITLE=()
-while IFS=$'\t' read -r cnt dom title; do
-  SRC_CNT+=("$cnt"); SRC_DOM+=("$dom"); SRC_TITLE+=("$title")
+SRC_CNT=(); SRC_DOM=(); SRC_URL=(); SRC_TITLE=()
+while IFS=$'\t' read -r cnt dom url title; do
+  SRC_CNT+=("$cnt"); SRC_DOM+=("$dom"); SRC_URL+=("$url"); SRC_TITLE+=("$title")
 done < <("$PYTHON" - "$JSON" <<'PY'
 import json, sys
 rows = []
@@ -145,10 +154,11 @@ for r in json.load(open(sys.argv[1], encoding="utf-8")):
         continue
     s = r["series"][0]
     if s.get("chapter_count", 0) > 0:
-        rows.append((s["chapter_count"], r["domain"], s["title"].replace("\t", " ")))
+        rows.append((s["chapter_count"], r["domain"], s.get("url", "").replace("\t", ""),
+                     s["title"].replace("\t", " ")))
 rows.sort(key=lambda x: -x[0])
-for c, d, t in rows[:3]:
-    print(f"{c}\t{d}\t{t}")
+for c, d, u, t in rows[:3]:
+    print(f"{c}\t{d}\t{u}\t{t}")
 PY
 )
 
@@ -267,6 +277,30 @@ pick_chapters() {
 }
 pick_chapters
 
+# ---- 4b. series info for ComicInfo.xml ---------------------------------------
+# MangaDex is asked by name; the picked source's series page is the fallback. If nothing is
+# found the chapters are still downloaded, just without ComicInfo.xml.
+META_FILE=""
+if [[ $COMICINFO != 0 ]]; then
+  if [[ ! -f manga_metadata.py ]]; then
+    echo "${DIM}manga_metadata.py not found next to mangacli.sh: no ComicInfo.xml will be added.${RST}"
+  else
+    echo "${DIM}Fetching series info (genres, summary)...${RST}"
+    METAJSON="$(mktemp "${TMPDIR:-/tmp}/mangacli.XXXXXX.json")"
+    # shellcheck disable=SC2086
+    "$PYTHON" manga_metadata.py "$QUERY" --sites mangadex --url "${SRC_URL[SRC_PICK]}" --stop-after 1 \
+      $META_ARGS --json "$METAJSON" >/dev/null 2>&1 </dev/null
+    META_SRC="$("$PYTHON" -c 'import json, sys; print(json.load(open(sys.argv[1])).get("merged", {}).get("site", ""))' \
+                "$METAJSON" 2>/dev/null)"
+    if [[ -n $META_SRC ]]; then
+      META_FILE="$METAJSON"
+      echo "${DIM}Series info from $META_SRC; ComicInfo.xml will be added to each .cbz.${RST}"
+    else
+      echo "${YEL}No series info found: the .cbz files get no ComicInfo.xml.${RST}"
+    fi
+  fi
+fi
+
 DL_NUM=(); DL_URL=()
 for ((i = 0; i < TOTAL; i++)); do
   if (( SEL[i] )); then DL_NUM+=("${CH_NUM[i]}"); DL_URL+=("${CH_URL[i]}"); fi
@@ -328,10 +362,11 @@ fi
 LOGTMP="$(mktemp -d "${TMPDIR:-/tmp}/mangacli.XXXXXX")"
 
 start_job() {
-  local i=$1
+  local i=$1 info=()
   ST[i]=downloading
+  [[ -n $META_FILE ]] && info=(--series-info "$META_FILE" --number "${DL_NUM[i]}")
   # shellcheck disable=SC2086
-  "$PYTHON" manga_dl.py "${DL_URL[i]}" -o "$DL_DIR" $DL_ARGS </dev/null >"$LOGTMP/$i.log" 2>&1 &
+  "$PYTHON" manga_dl.py "${DL_URL[i]}" -o "$DL_DIR" "${info[@]}" $DL_ARGS </dev/null >"$LOGTMP/$i.log" 2>&1 &
   PID[i]=$!
 }
 finish_job() {
