@@ -1,0 +1,335 @@
+#!/usr/bin/env bash
+# mangacli.sh - search a manga, pick a source, pick chapters, download to ./downloads
+#
+#   ./mangacli.sh
+#
+# Flow: ask for a name -> manga_search.py finds up to 3 sources (most chapters first)
+#       -> pick a source -> tick chapters (all are ticked to start) -> manga_dl.py
+#       downloads them one by one into ./downloads with a live progress list.
+#
+# Keep this file next to manga_dl.py, manga_search.py and supported_sites.json.
+#
+# Optional environment variables:
+#   PYTHON       python to use                      (default: python3)
+#   DL_DIR       download folder                    (default: ./downloads)
+#   SEARCH_ARGS  extra flags for manga_search.py    e.g. SEARCH_ARGS="--stop-after 0"
+#   DL_ARGS      extra flags for manga_dl.py        e.g. DL_ARGS="--profile cf_profile"
+
+if (( BASH_VERSINFO[0] < 4 )); then
+  echo "mangacli.sh needs bash 4 or newer." >&2
+  exit 1
+fi
+if [[ ! -t 0 || ! -t 1 ]]; then
+  echo "mangacli.sh is interactive; run it in a terminal." >&2
+  exit 1
+fi
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$SCRIPT_DIR" || exit 1
+
+# Use the project's venv (where playwright lives) automatically, no manual activate needed.
+# Order: $PYTHON if set, an already-active venv, ./venv, ./.venv, then plain python3.
+if [[ -z ${PYTHON:-} ]]; then
+  if [[ -n ${VIRTUAL_ENV:-} ]]; then
+    PYTHON="$VIRTUAL_ENV/bin/python"
+  elif [[ -x venv/bin/python ]]; then
+    PYTHON="$SCRIPT_DIR/venv/bin/python"
+  elif [[ -x .venv/bin/python ]]; then
+    PYTHON="$SCRIPT_DIR/.venv/bin/python"
+  else
+    PYTHON=python3
+  fi
+fi
+DL_DIR="${DL_DIR:-./downloads}"
+SEARCH_ARGS="${SEARCH_ARGS:-}"
+DL_ARGS="${DL_ARGS:-}"
+
+for f in manga_dl.py manga_search.py; do
+  [[ -f $f ]] || { echo "Missing $f next to mangacli.sh" >&2; exit 1; }
+done
+
+BOLD=$'\e[1m'; DIM=$'\e[2m'; RED=$'\e[31m'; GRN=$'\e[32m'; YEL=$'\e[33m'
+CYN=$'\e[36m'; REV=$'\e[7m'; RST=$'\e[0m'
+
+JSON=""
+CHILD=""
+cleanup() {
+  [[ -n $CHILD ]] && kill "$CHILD" 2>/dev/null
+  printf '\e[?25h'
+  [[ -n $JSON ]] && rm -f "$JSON"
+}
+trap cleanup EXIT
+trap 'echo; exit 130' INT TERM
+
+# ---- tiny frame renderer: build a block of lines, redraw it in place ---------
+FRAME=""; FRAME_LINES=0; LINES_SHOWN=0; ROWS=24; COLS=80
+
+term_size() {
+  local r c
+  read -r r c < <(stty size 2>/dev/null) && { ROWS=$r; COLS=$c; }
+  (( ROWS < 10 )) && ROWS=10
+  (( COLS < 40 )) && COLS=40
+}
+frame_start() { FRAME=""; FRAME_LINES=0; term_size; }
+emit() { FRAME+="$1"$'\e[K\n'; FRAME_LINES=$((FRAME_LINES + 1)); }
+frame_flush() {
+  (( LINES_SHOWN )) && printf '\e[%dA' "$LINES_SHOWN"
+  printf '\r%s\e[J' "$FRAME"
+  LINES_SHOWN=$FRAME_LINES
+}
+frame_erase() {
+  (( LINES_SHOWN )) && printf '\e[%dA\r\e[J' "$LINES_SHOWN"
+  LINES_SHOWN=0
+}
+fit() {  # fit TEXT WIDTH -> TEXT cut to WIDTH characters
+  local s=$1 w=$2
+  (( w < 8 )) && w=8
+  (( ${#s} > w )) && s="${s:0:w-1}…"
+  printf '%s' "$s"
+}
+
+# ---- keyboard ----------------------------------------------------------------
+KEY=""
+read_key() {
+  local k rest="" more=""
+  IFS= read -rsn1 k || { KEY=$'\e'; return; }
+  if [[ $k == $'\e' ]]; then
+    IFS= read -rsn2 -t 0.05 rest || true
+    if [[ $rest =~ [0-9]$ ]]; then
+      IFS= read -rsn1 -t 0.05 more || true
+      rest+=$more
+    fi
+    k+=$rest
+  fi
+  KEY=$k            # Enter arrives as the empty string
+}
+
+pad_num() {  # 1 -> 01, 12.5 -> 12.5, 131 -> 131 (same as manga_dl.py)
+  local w=${1%%.*} f=""
+  [[ $1 == *.* ]] && f=".${1#*.}"
+  [[ $w =~ ^[0-9]+$ ]] && printf '%02d%s' "$((10#$w))" "$f" || printf '%s' "$1"
+}
+
+# ---- 1. ask for the name -----------------------------------------------------
+QUERY="$*"
+if [[ -z $QUERY ]]; then
+  read -r -p "${BOLD}Manga name:${RST} " QUERY
+fi
+QUERY="${QUERY#"${QUERY%%[![:space:]]*}"}"; QUERY="${QUERY%"${QUERY##*[![:space:]]}"}"
+[[ -n $QUERY ]] || { echo "No name given."; exit 1; }
+
+# ---- 2. search ---------------------------------------------------------------
+JSON="$(mktemp "${TMPDIR:-/tmp}/mangacli.XXXXXX.json")"
+echo
+echo "${DIM}Searching supported sites (stops after 3 sources have it)...${RST}"
+# shellcheck disable=SC2086
+"$PYTHON" manga_search.py "$QUERY" --stop-after 3 $SEARCH_ARGS --json "$JSON" >/dev/null </dev/null
+if [[ ! -s $JSON ]]; then
+  echo "${RED}Search failed or found nothing.${RST} Run:  $PYTHON manga_search.py \"$QUERY\"  to see why." >&2
+  exit 1
+fi
+
+SRC_CNT=(); SRC_DOM=(); SRC_TITLE=()
+while IFS=$'\t' read -r cnt dom title; do
+  SRC_CNT+=("$cnt"); SRC_DOM+=("$dom"); SRC_TITLE+=("$title")
+done < <("$PYTHON" - "$JSON" <<'PY'
+import json, sys
+rows = []
+for r in json.load(open(sys.argv[1], encoding="utf-8")):
+    if r.get("error") or not r.get("series"):
+        continue
+    s = r["series"][0]
+    if s.get("chapter_count", 0) > 0:
+        rows.append((s["chapter_count"], r["domain"], s["title"].replace("\t", " ")))
+rows.sort(key=lambda x: -x[0])
+for c, d, t in rows[:3]:
+    print(f"{c}\t{d}\t{t}")
+PY
+)
+
+if (( ${#SRC_DOM[@]} == 0 )); then
+  echo "${RED}No source with readable chapters for \"$QUERY\".${RST}" >&2
+  exit 1
+fi
+
+# ---- 3. pick a source --------------------------------------------------------
+SRC_PICK=0
+pick_source() {
+  local cur=0 n=${#SRC_DOM[@]} i line
+  printf '\e[?25l'
+  LINES_SHOWN=0
+  while :; do
+    frame_start
+    emit ""
+    emit "${BOLD}Sources for \"$QUERY\"${RST} ${DIM}(most chapters first)${RST}"
+    emit ""
+    for ((i = 0; i < n; i++)); do
+      line=$(printf '%d) %-24s %5s chapters   %s' "$((i + 1))" "${SRC_DOM[i]}" "${SRC_CNT[i]}" \
+             "$(fit "${SRC_TITLE[i]}" $((COLS - 52)))")
+      if (( i == cur )); then emit " ${REV}> ${line} ${RST}"; else emit "   ${line}"; fi
+    done
+    emit ""
+    emit "${DIM}up/down move · enter select · 1-$n jump · q quit${RST}"
+    frame_flush
+    read_key
+    case $KEY in
+      $'\e[A'|$'\eOA'|k) (( cur > 0 )) && cur=$((cur - 1)) ;;
+      $'\e[B'|$'\eOB'|j) (( cur < n - 1 )) && cur=$((cur + 1)) ;;
+      [1-9]) (( KEY <= n )) && { cur=$((KEY - 1)); break; } ;;
+      '') break ;;
+      q|$'\e') frame_erase; printf '\e[?25h'; exit 0 ;;
+    esac
+  done
+  SRC_PICK=$cur
+  frame_erase
+  printf '\e[?25h'
+}
+pick_source
+
+SERIES_TITLE="${SRC_TITLE[SRC_PICK]}"
+SOURCE="${SRC_DOM[SRC_PICK]}"
+
+# chapters of the chosen source, ascending
+CH_NUM=(); CH_URL=()
+while IFS=$'\t' read -r num url; do
+  CH_NUM+=("$num"); CH_URL+=("$url")
+done < <("$PYTHON" - "$JSON" "$SOURCE" <<'PY'
+import json, sys
+def key(c):
+    try:
+        return float(c["number"])
+    except ValueError:
+        return 1e9
+for r in json.load(open(sys.argv[1], encoding="utf-8")):
+    if r["domain"] == sys.argv[2] and r.get("series"):
+        seen = set()
+        for c in sorted(r["series"][0]["chapters"], key=key):
+            if c["number"] in seen:
+                continue
+            seen.add(c["number"])
+            print(f'{c["number"]}\t{c["url"]}')
+        break
+PY
+)
+TOTAL=${#CH_NUM[@]}
+(( TOTAL > 0 )) || { echo "${RED}No chapters found on $SOURCE.${RST}" >&2; exit 1; }
+
+# ---- 4. pick chapters --------------------------------------------------------
+SEL=()
+pick_chapters() {
+  local cur=0 top=0 view i mark msg="" cnt
+  for ((i = 0; i < TOTAL; i++)); do SEL[i]=1; done      # everything ticked: Enter = download all
+  printf '\e[?25l'
+  LINES_SHOWN=0
+  while :; do
+    frame_start
+    view=$((ROWS - 9)); (( view < 3 )) && view=3; (( view > TOTAL )) && view=TOTAL
+    (( cur < top )) && top=$cur
+    (( cur >= top + view )) && top=$((cur - view + 1))
+    cnt=0; for ((i = 0; i < TOTAL; i++)); do (( SEL[i] )) && cnt=$((cnt + 1)); done
+    emit ""
+    emit "${BOLD}$(fit "$SERIES_TITLE" $((COLS - 20)))${RST} ${DIM}on $SOURCE${RST}"
+    emit "${CYN}$cnt of $TOTAL chapters selected${RST}"
+    emit ""
+    for ((i = top; i < top + view; i++)); do
+      (( SEL[i] )) && mark="${GRN}[x]${RST}" || mark="[ ]"
+      if (( i == cur )); then emit " ${REV}>${RST} $mark ${REV}Chapter $(pad_num "${CH_NUM[i]}")${RST}"
+      else emit "   $mark Chapter $(pad_num "${CH_NUM[i]}")"; fi
+    done
+    emit "${DIM}  showing $((top + 1))-$((top + view)) of $TOTAL${RST}"
+    emit "${DIM}up/down move · space tick/untick · a all/none · enter download · q quit${RST}"
+    emit "${YEL}${msg}${RST}"
+    frame_flush
+    msg=""
+    read_key
+    case $KEY in
+      $'\e[A'|$'\eOA'|k) (( cur > 0 )) && cur=$((cur - 1)) ;;
+      $'\e[B'|$'\eOB'|j) (( cur < TOTAL - 1 )) && cur=$((cur + 1)) ;;
+      $'\e[5~') cur=$((cur - view)); (( cur < 0 )) && cur=0 ;;
+      $'\e[6~') cur=$((cur + view)); (( cur > TOTAL - 1 )) && cur=$((TOTAL - 1)) ;;
+      $'\e[H'|$'\e[1~'|g) cur=0 ;;
+      $'\e[F'|$'\e[4~'|G) cur=$((TOTAL - 1)) ;;
+      ' ') SEL[cur]=$(( 1 - SEL[cur] ))
+           (( cur < TOTAL - 1 )) && cur=$((cur + 1)) ;;
+      a|A) if (( cnt == TOTAL )); then for ((i = 0; i < TOTAL; i++)); do SEL[i]=0; done
+           else for ((i = 0; i < TOTAL; i++)); do SEL[i]=1; done; fi ;;
+      '') if (( cnt > 0 )); then break; else msg="Nothing selected - tick at least one chapter."; fi ;;
+      q|$'\e') frame_erase; printf '\e[?25h'; exit 0 ;;
+    esac
+  done
+  frame_erase
+  printf '\e[?25h'
+}
+pick_chapters
+
+DL_NUM=(); DL_URL=()
+for ((i = 0; i < TOTAL; i++)); do
+  if (( SEL[i] )); then DL_NUM+=("${CH_NUM[i]}"); DL_URL+=("${CH_URL[i]}"); fi
+done
+N=${#DL_NUM[@]}
+
+# ---- 5. download with live progress -----------------------------------------
+mkdir -p "$DL_DIR"
+LOG="$DL_DIR/mangacli.log"
+: > "$LOG"
+ST=(); for ((i = 0; i < N; i++)); do ST[i]=waiting; done
+SPIN=('|' '/' '-' '\'); FR=0; CUR=0
+
+render_progress() {
+  local i view start end done_n=0 fail_n=0 label
+  for ((i = 0; i < N; i++)); do
+    [[ ${ST[i]} == done ]] && done_n=$((done_n + 1))
+    [[ ${ST[i]} == failed ]] && fail_n=$((fail_n + 1))
+  done
+  view=$((ROWS - 8)); (( view < 3 )) && view=3; (( view > N )) && view=N
+  start=$((CUR - view / 2)); (( start < 0 )) && start=0
+  (( start + view > N )) && start=$((N - view))
+  end=$((start + view))
+  frame_start
+  emit ""
+  emit "${BOLD}Series title: $(fit "$SERIES_TITLE" $((COLS - 16)))${RST}  ${DIM}($SOURCE -> $DL_DIR)${RST}"
+  emit ""
+  for ((i = start; i < end; i++)); do
+    label="Chapter $(pad_num "${DL_NUM[i]}")"
+    case ${ST[i]} in
+      done)        emit "  $label - ${GRN}Downloaded${RST}" ;;
+      downloading) emit "  $label - ${YEL}Downloading ${SPIN[FR % 4]}${RST}" ;;
+      failed)      emit "  $label - ${RED}Failed${RST}" ;;
+      *)           emit "  ${DIM}$label - Waiting${RST}" ;;
+    esac
+  done
+  (( view < N )) && emit "${DIM}  showing $((start + 1))-$end of $N${RST}" || emit ""
+  emit "${CYN}Downloaded $done_n/$N${RST}$( (( fail_n )) && printf '  %sFailed %d%s' "$RED" "$fail_n" "$RST")"
+  frame_flush
+}
+
+printf '\e[?25l'
+LINES_SHOWN=0
+# shellcheck disable=SC2086
+for ((i = 0; i < N; i++)); do
+  CUR=$i
+  ST[i]=downloading
+  printf '\n=== Chapter %s  %s\n' "${DL_NUM[i]}" "${DL_URL[i]}" >> "$LOG"
+  "$PYTHON" manga_dl.py "${DL_URL[i]}" -o "$DL_DIR" $DL_ARGS </dev/null >> "$LOG" 2>&1 &
+  CHILD=$!
+  while kill -0 "$CHILD" 2>/dev/null; do
+    render_progress
+    FR=$((FR + 1))
+    sleep 0.15
+  done
+  if wait "$CHILD"; then ST[i]=done; else ST[i]=failed; fi
+  CHILD=""
+  render_progress
+done
+printf '\e[?25h'
+
+# ---- 6. summary --------------------------------------------------------------
+echo
+FAILED=()
+for ((i = 0; i < N; i++)); do [[ ${ST[i]} == failed ]] && FAILED+=("${DL_NUM[i]}"); done
+if (( ${#FAILED[@]} )); then
+  echo "${RED}${#FAILED[@]} chapter(s) failed:${RST} ${FAILED[*]}"
+  echo "Details: $LOG"
+  exit 1
+fi
+echo "${GRN}All $N chapter(s) saved to $DL_DIR${RST}"
