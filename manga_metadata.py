@@ -115,6 +115,19 @@ META: dict[str, dict] = {
     "bato1.co.uk": {"status": "working", "description_selector": "#synopsisModal p.text-muted"},
     # the type (MANHWA) is the small label above the title, next to the status: <span class="text-accent-text">
     "coffeemanga.net": {"status": "working", "type_selector": "p > span.text-accent-text"},
+    # details are in a collapsed panel (still in the DOM); the genres are the first block there, the
+    # others are tags / formats / trackers. Credits are Story + Art links, told apart by their href.
+    "comix.to": {
+        "status": "working", "no_expand": True, "series_wait": ".mpage__title",
+        "title_selector": ".mpage__title",
+        "description_selector": ".mpage__desc",
+        "genre_selector": ".mpage__detail:first-child .mpage__chip",
+        "author_selector": ".mpage__credit-name[href*='authors=']",
+        "artist_selector": ".mpage__credit-name[href*='artists=']",
+        "status_selector": ".mpage__badge--status",
+        "year_selector": ".mpage__badge.mono:not(.mpage__badge--lang)",
+        "type_selector": ".mpage__badge--type",
+    },
     "atsu.moe": {"status": "working", "no_expand": True, "page_json": "mangaPage"},
 }
 DEFAULT_META: dict = {"status": "guess"}
