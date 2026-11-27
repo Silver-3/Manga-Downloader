@@ -136,7 +136,7 @@ SEARCH: dict[str, dict] = {
                  "chapters_api": {"url": "/api/manga/allChapters?mangaId={id}",
                                   "chapter_url": "/read/{id}/{cid}"}},
     "bato1.co.uk": {"status": "working", "search": ["/filter?keyword={q}"]},
-    "coffeemanga.net": {"status": "wokring", "search": ["/search?q={q}"]},   # not Madara any more
+    "coffeemanga.net": {"status": "working", "search": ["/search?q={q}"]},   # not Madara any more
     # comix.to: the chapter list comes from a paged JSON API (20 rows/page); the in-page pager
     # + "verify you're human" popup (wafcap) is only the fallback if the API refuses us.
     # One row per scanlation group, so a chapter can appear several times (first one is kept).
@@ -158,11 +158,15 @@ SEARCH: dict[str, dict] = {
                  "challenge_selector": "div.wafcap",
                  "launch": True, "profile": "~/cf_chrome",      # run in a self-launched system Chromium
                  "latest": {"card": ".lrow", "chapter": ".lrow__ch"}},   # "CH.58" on each result card
-    "fanfox.net": {"status": "guess", "search": ["/search?title={q}"],
+    "fanfox.net": {"status": "working", "search": ["/search?title={q}"],
                    "chapter_selector": "#chapterlist a"},
-    "m.fanfox.net": {"status": "guess", "mirror_of": "fanfox.net",
-                     "search": ["/search?title={q}"]},
-    "mangaball.com": {"status": "guess", "search": ["/search-advanced?search_input={q}", "/?s={q}"]},
+    # series page = Next.js; the chapter list is paged (5/page) and rows are only labelled via the
+    # flag link's title="Read Ch. 58" (the "Read" button itself has no number)
+    "mangaball.com": {"status": "working", "search": ["/search-advanced?search_input={q}", "/?s={q}"],
+                      "chapter_selector": 'a[href*="/chapter-detail/"][title^="Read Ch"]',
+                      "next_selector": 'button:has-text("Next")',
+                      "page_size": {"selector": 'select[title="Per page"]', "value": "20"},
+                      "page_delay": 700},
     "mangacherri.com": {"status": "guess", "search": ["/search?q={q}", "/search?keyword={q}"]},
     "mangadot.net": {"status": "guess", "search": ["/search?q={q}", "/search?keyword={q}"]},
     "mangafire.to": {"status": "guess", "search": ["/filter?keyword={q}"]},
@@ -220,6 +224,7 @@ JS_CHAPTER_LINKS = r"""
       const anc = []; let p = a.parentElement;
       for (let i = 0; i < 4 && p; i++, p = p.parentElement) anc.push(p);
       return {href: a.href, text: (a.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 120),
+              title: (a.getAttribute('title') || a.getAttribute('aria-label') || '').trim().slice(0, 80),
               sig: anc.slice(1).map(nm).join(' < ')};
     });
 }
@@ -424,6 +429,8 @@ def parse_chapters(raw: list[dict], cfg: dict) -> tuple[list[Chapter], list[str]
     groups: dict[str, list[tuple]] = defaultdict(list)
     for r in raw:
         num, span = chapter_number(r["href"], r["text"], cfg)
+        if num is None and r.get("title"):       # icon-only links: number lives in title="Read Ch. 58"
+            num, span = chapter_number(r["href"], r["title"], cfg)
         if num is not None:
             groups[r["sig"]].append((num, r, span))
     notes = []
@@ -743,7 +750,8 @@ def collect_pages(page, cfg: dict, dbg: Dbg, headed: bool = False, max_pages: in
     def wait_change(key, secs: float) -> bool:
         for _ in range(int(secs * 4)):
             page.wait_for_timeout(250)
-            if hrefs() != key:
+            cur = hrefs()
+            if cur and cur != key:      # not the empty loading skeleton some sites show between pages
                 return True
         return False
 
@@ -884,6 +892,14 @@ def get_chapters(page, url: str, cfg: dict, args, dbg: Dbg) -> list[Chapter]:
             dbg.snap(page, "series")
             return chapters
         dbg.say("chapter API refused us; reading the on-page chapter list instead")
+    ps = cfg.get("page_size")
+    if ps:                                   # fewer pages to click through (mangaball: 5 -> 20 per page)
+        try:
+            page.select_option(ps["selector"], ps["value"], timeout=3000)
+            page.wait_for_timeout(800)
+            dbg.log(f"page size set to {ps['value']}")
+        except Exception as e:
+            dbg.log(f"page size select failed: {type(e).__name__}")
     if cfg.get("next_selector"):
         raw = collect_pages(page, cfg, dbg, args.headed)
     else:

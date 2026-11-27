@@ -26,14 +26,14 @@ A manga downloader made using python and indexes 15+ sites
 - weebcenteral.com: working
 - zazamanga.com: working
 
-## Searcher (6/18)
+## Searcher (7/18)
 - asurascans.com: working
 - atsu.moe: working
 - bato1.co.uk: working
 - coffeemanga.net: working
 - comix.to: working
 - fanfox.net: working
-- mangaball.com: broken
+- mangaball.com: working
 - mangacherri.com: broken
 - mangadex.org: broken
 - mangadot.net: broken
