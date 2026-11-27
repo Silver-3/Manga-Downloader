@@ -89,6 +89,8 @@ MAX_GENRES = 25
 # A "Type" shown on the series page (Type: Manhwa) that means vertical-scroll reading: "Long Strip"
 # is added to the genres, which makes manga_dl.py write the webtoon reading direction.
 LONG_STRIP_TYPES = {"manhwa", "webtoon"}      # add "manhua" here if you want those treated the same
+# A genre/tag with one of these names means the same ("Webtoons" on fanfox.net): "Long Strip" is added
+LONG_STRIP_GENRES = {"webtoon", "webtoons"}
 MD_RATINGS = ("safe", "suggestive", "erotica", "pornographic")   # MangaDex hides the last two by default
 
 # ---- per-site metadata configs (add / fix sites here) -----------------------
@@ -128,6 +130,19 @@ META: dict[str, dict] = {
         "year_selector": ".mpage__badge.mono:not(.mpage__badge--lang)",
         "type_selector": ".mpage__badge--type",
     },
+    # old-style site: the visible synopsis is cut off with "...more" (its link copies .fullcontent over it
+    # when clicked); the hidden .fullcontent has the whole text, so it is read directly and nothing is
+    # clicked. The genre list includes "Webtoons" (the site's own tag), which also means Long Strip.
+    "fanfox.net": {
+        "status": "working", "no_expand": True,
+        "title_selector": ".detail-info-right-title-font",
+        "description_selector": ".fullcontent",
+        "genre_selector": ".detail-info-right-tag-list a",
+        "author_selector": ".detail-info-right-say a",
+        "status_selector": ".detail-info-right-title-tip",
+    },
+    # mobile copy of fanfox.net, never looked up (see also manga_search.py)
+    "m.fanfox.net": {"status": "guess", "mirror_of": "fanfox.net"},
     "atsu.moe": {"status": "working", "no_expand": True, "page_json": "mangaPage"},
 }
 DEFAULT_META: dict = {"status": "guess"}
@@ -480,7 +495,8 @@ def parse_page_meta(raw: dict, fallback_title: str) -> Meta:
     year = (re.search(r"\b(19|20)\d{2}\b", raw.get("year") or "") or [""])[0]
     typ = re.sub(r"[^a-z ]", "", (raw.get("type") or "").lower()).strip()
     genres = clean_list(raw.get("genres"), MAX_GENRES)
-    if typ in LONG_STRIP_TYPES and not any(g.lower() == "long strip" for g in genres):
+    if ((typ in LONG_STRIP_TYPES or any(g.lower() in LONG_STRIP_GENRES for g in genres))
+            and not any(g.lower() == "long strip" for g in genres)):
         genres.append("Long Strip")
     return Meta(name=clean_name(raw.get("title") or fallback_title), type=typ,
                 genres=genres,
@@ -548,6 +564,9 @@ def _host(url: str) -> str:
 def _ordered_domains(names: str | None, include_mirrors: bool) -> list[str]:
     from manga_search import select_sites
     doms = select_sites(names, include_mirrors)
+    if not include_mirrors:        # mirrors only when named in full (--sites m.fanfox.net)
+        wanted = [n.strip().lower() for n in (names or "").split(",") if n.strip()]
+        doms = [d for d in doms if not meta_cfg(d).get("mirror_of") or d in wanted]
     return sorted(doms, key=lambda d: (not meta_cfg(d).get("handler"), d))   # API sites first
 
 
@@ -706,8 +725,9 @@ def main() -> None:
     if sites:                       # --sites mangadex, mangafire -> domains; say which names matched nothing
         known = [r["domain"] for r in supported_sites()]
         doms = []                        # keep the order the user gave: it decides which site wins a merge
-        for s in sites:
-            doms += [d for d in known if s in d and d not in doms]
+        for s in sites:       # mirrors (m.fanfox.net) only when named in full or with --include-mirrors
+            doms += [d for d in known if s in d and d not in doms
+                     and (args.include_mirrors or not meta_cfg(d).get("mirror_of") or d == s)]
         bad = [s for s in sites if not any(s in d for d in known)]
         if bad:
             print(f"unknown site(s): {', '.join(bad)}  (see: python manga_dl.py --sites)", file=sys.stderr)

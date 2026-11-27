@@ -80,7 +80,8 @@ SITE CONFIG KEYS (SEARCH dict below; all optional)
                      href_from applied (/comments/ -> /viewer/); `label` limits which elements
                      the number is read from; the row containing `skip_marker` and the next
                      skip_count-1 rows (the locked "read on the app" rows) are dropped
-    mirror_of        domain this site duplicates (skipped unless named with --sites)
+    mirror_of        domain this site duplicates (skipped everywhere, also for a partial --sites name like
+                     "fanfox", unless named in full: --sites m.fanfox.net, or --include-mirrors)
     disabled         True = skipped in normal searches (unless named with --sites)
     handler          "mangadex" = official API, no browser
 
@@ -185,6 +186,8 @@ SEARCH: dict[str, dict] = {
                       "launch": True, "profile": "~/cf_chrome"},
     "fanfox.net": {"status": "working", "search": ["/search?title={q}"],
                    "chapter_selector": "#chapterlist a"},
+    # mobile copy of fanfox.net: never searched (its search page finds nothing and it just waits)
+    "m.fanfox.net": {"status": "guess", "mirror_of": "fanfox.net"},
     # series page = Next.js; the chapter list is paged (5/page) and rows are only labelled via the
     # flag link's title="Read Ch. 58" (the "Read" button itself has no number)
     "mangaball.com": {"status": "working", "search": ["/search-advanced?search_input={q}", "/?s={q}"],
@@ -1289,7 +1292,9 @@ def select_sites(names: str | None, include_mirrors: bool) -> list[str]:
     known = [row["domain"] for row in supported_sites()]
     if names:
         wanted = [n.strip().lower() for n in names.split(",") if n.strip()]
-        chosen = [d for d in known if any(w in d for w in wanted)]
+        # substring match (--sites fanfox), but mirror sites only when named in full or with --include-mirrors
+        chosen = [d for d in known if any(w in d for w in wanted)
+                  and (include_mirrors or not site_cfg(d).get("mirror_of") or d in wanted)]
         # allow sites that aren't in manga_dl yet but are in SEARCH or given as full domains
         chosen += [w for w in wanted if "." in w and w not in chosen and not any(w in d for d in known)]
         return chosen

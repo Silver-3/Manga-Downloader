@@ -72,7 +72,7 @@
       "status": {
         "download": "working",
         "search": "working",
-        "metadata": "guess"
+        "metadata": "working"
       },
       "example": "https://fanfox.net/manga/the_lazy_prince_becomes_a_genius/c001/1.html",
       "notes": "scroll-strip reader; page count from imagecount"
