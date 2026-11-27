@@ -144,6 +144,18 @@ META: dict[str, dict] = {
     # no selectors needed: title, genres (JSON-LD, incl. the "Webtoon" tag that adds Long Strip), authors
     # and description are all read from the page's JSON-LD / meta tags
     "mangaball.com": {"status": "working"},
+    # the generic reader picked the genres of a recommended title (Drama, Romance) and found no author.
+    # The page has no type / format field, so Long Strip cannot be told from it (MangaDex usually has it).
+    # Year is in "FIRST BLOOMED · 2025", the first eyebrow line directly inside the page shell.
+    "mangacherri.com": {
+        "status": "working", "no_expand": True,
+        "title_selector": ".cherri-detail__copy h1",
+        "description_selector": ".cherri-detail__description",
+        "genre_selector": ".cherri-detail__chips a",
+        "author_selector": ".cherri-detail__copy > p:not([class]) > strong",
+        "status_selector": ".cherri-detail__copy > .eyebrow",
+        "year_selector": ".cherri-shell > p.eyebrow",
+    },
     # mobile copy of fanfox.net, never looked up (see also manga_search.py)
     "m.fanfox.net": {"status": "guess", "mirror_of": "fanfox.net"},
     "atsu.moe": {"status": "working", "no_expand": True, "page_json": "mangaPage"},
