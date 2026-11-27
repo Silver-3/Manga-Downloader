@@ -113,6 +113,8 @@ META: dict[str, dict] = {
     # the series page only shows a "Read full synopsis +" link; the text itself is in a modal
     # (the site's own synopsis is cut short with "...", that is all it has)
     "bato1.co.uk": {"status": "working", "description_selector": "#synopsisModal p.text-muted"},
+    # the type (MANHWA) is the small label above the title, next to the status: <span class="text-accent-text">
+    "coffeemanga.net": {"status": "working", "type_selector": "p > span.text-accent-text"},
     "atsu.moe": {"status": "working", "no_expand": True, "page_json": "mangaPage"},
 }
 DEFAULT_META: dict = {"status": "guess"}
