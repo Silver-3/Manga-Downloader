@@ -57,6 +57,8 @@ SITE CONFIG KEYS (META dict below; all optional)
     expand               list of CSS selectors to click first ("Read more" buttons)
     series_wait          CSS selector to wait for on the series page (JS-rendered sites)
     no_expand            True = never click "more" buttons (they navigate away on some sites)
+    year_regex           regex run on the page's HTML when no year was found (group 1 = the year), for sites
+                         that only keep it in embedded app data
     page_json            name of a window.<name> object holding the series data (read instead of the
                          HTML; fields: title, synopsis, genres[{name}], authors[{name,type}], status,
                          type, released)
@@ -88,7 +90,7 @@ MIN_SCORE = 0.75        # the matched title must score at least this against the
 MAX_GENRES = 25
 # A "Type" shown on the series page (Type: Manhwa) that means vertical-scroll reading: "Long Strip"
 # is added to the genres, which makes manga_dl.py write the webtoon reading direction.
-LONG_STRIP_TYPES = {"manhwa", "webtoon"}      # add "manhua" here if you want those treated the same
+LONG_STRIP_TYPES = {"manhwa", "manhua", "webtoon"}
 # A genre/tag with one of these names means the same ("Webtoons" on fanfox.net): "Long Strip" is added
 LONG_STRIP_GENRES = {"webtoon", "webtoons"}
 MD_RATINGS = ("safe", "suggestive", "erotica", "pornographic")   # MangaDex hides the last two by default
@@ -155,6 +157,33 @@ META: dict[str, dict] = {
         "author_selector": ".cherri-detail__copy > p:not([class]) > strong",
         "status_selector": ".cherri-detail__copy > .eyebrow",
         "year_selector": ".cherri-shell > p.eyebrow",
+    },
+    # type = the first badge of the title block (Manhwa); the year is not shown anywhere on the page, it is
+    # only in the embedded app data (...\"year\",2025...). "Long Strip" follows from the Manhwa type.
+    "mangadot.net": {
+        "status": "working", "no_expand": True,
+        "type_selector": "main header > div:first-child > span:first-child",
+        "year_regex": r'\\"year\\",\s*((?:19|20)\d{2})\b',
+    },
+    # the generic reader took the site-wide boilerplate as description and "all" as type. The year is the
+    # plain badge after the status badge (no class of its own), so it is matched by its HTML.
+    "mangafire.to": {
+        "status": "working", "no_expand": True,
+        "title_selector": ".title-detail__title",
+        "description_selector": ".title-detail__synopsis p",
+        "genre_selector": ".title-detail__tags a",
+        "author_selector": ".title-detail__credit-link[href*='authors=']",
+        "artist_selector": ".title-detail__credit-link[href*='artists=']",
+        "status_selector": ".badge--status",
+        "type_selector": ".title-detail__badges .badge:first-child",
+        "year_regex": r'<span class="badge">((?:19|20)\d{2})</span>',
+    },
+    # the generic reader took the "Top tags" sidebar (user tags with vote counts) as genres. The real
+    # genres are the links in the info table; the "N released" year there is not reliable, so no year.
+    "mangago.me": {
+        "status": "working", "no_expand": True,
+        "description_selector": ".manga_summary",
+        "genre_selector": ".manga_right a[href*='/genre/']",
     },
     # mobile copy of fanfox.net, never looked up (see also manga_search.py)
     "m.fanfox.net": {"status": "guess", "mirror_of": "fanfox.net"},
@@ -229,6 +258,10 @@ def clean_description(text: str, markdown: bool = False) -> str:
     if markdown:                      # MangaDex: after a '---' line come links, other languages, etc.
         text = _SEP_LINE.split(text, maxsplit=1)[0]
         text = re.sub(r"\*\*(.+?)\*\*|__(.+?)__", lambda m: m[1] or m[2], text)
+    # mangago.me puts a generated sentence in front of the real synopsis:
+    # "X is a Manga/Manhwa/Manhua in (English/Raw) language, ... written by ... This Comic is About"
+    text = re.sub(r"^\s*[^\n]{0,200}?\bis a Manga/Manhwa/Manhua in \(English/Raw\) language\b.*?"
+                  r"(?:This Comic is About|\n)\s*", "", text, count=1, flags=re.I | re.S)
     text = re.sub(r"^\s*(?:synopsis|description|summary|plot|overview)\s*[:\-]?\s*\n?", "", text, flags=re.I)
     text = re.sub(r"\s*(?:\.\.\.|…)?\s*(?:read|show|view|see)\s+(?:more|less)\s*$", "", text, flags=re.I)
     text = "\n".join(line.strip() for line in text.split("\n"))
@@ -540,6 +573,11 @@ def page_meta(sctx, domain: str, url: str, cfg: dict, args, dbg: MDbg) -> Meta:
             raw = ev(page, JS_META, {k: cfg.get(k) for k in (
             "title_selector", "description_selector", "genre_selector", "author_selector",
                 "artist_selector", "status_selector", "year_selector", "type_selector")})
+        if cfg.get("year_regex") and not re.search(r"\b(19|20)\d{2}\b", raw.get("year") or ""):
+            m = re.search(cfg["year_regex"], page.content())
+            if m:
+                raw["year"] = m.group(1)
+                raw.setdefault("how", {})["year"] = "year_regex"
         dbg.log(f"series page: {page.url}  (clicked {clicks} 'more' button(s))")
         for k in ("title", "description", "genres", "authors", "artists", "status", "year", "type"):
             v = raw.get(k)
