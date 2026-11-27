@@ -2,5 +2,6 @@ __pycache__/
 cf_profile/
 cf_chrome/
 debug/
+downloads/
 venv/
 *.txt
