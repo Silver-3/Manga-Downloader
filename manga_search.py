@@ -137,17 +137,27 @@ SEARCH: dict[str, dict] = {
                                   "chapter_url": "/read/{id}/{cid}"}},
     "bato1.co.uk": {"status": "working", "search": ["/filter?keyword={q}"]},
     "coffeemanga.net": {"status": "wokring", "search": ["/search?q={q}"]},   # not Madara any more
-    # DISABLED for now: a "verify you're human" popup blocks the chapter list (see --debug).
-    # Skipped unless named (--sites comix). Remove "disabled" once it is sorted out.
-    # The chapter list is 20 rows per page with a pager (one row per scanlation group, so a
-    # chapter can appear several times); next_selector makes it click through every page.
-    "comix.to": {"status": "blocked", "disabled": True,
+    # comix.to: the chapter list comes from a paged JSON API (20 rows/page); the in-page pager
+    # + "verify you're human" popup (wafcap) is only the fallback if the API refuses us.
+    # One row per scanlation group, so a chapter can appear several times (first one is kept).
+    "comix.to": {"status": "working",
                  "search": ["/browse?q={q}&sort=relevance%3Adesc"],
+                 "chapters_api": {
+                     "url": "/api/v1/manga/{id}/chapters?page={page}&limit={limit}"
+                            "&order%5Bnumber%5D=desc&v=2&w=00010101",
+                     "id_regex": r"/title/([^/-]+)",          # /title/l9vj2-the-demon-king... -> l9vj2
+                     "limit": 100,                            # falls back to 20 if refused
+                     "chapter_url": "/title/{slug}/{cid}-chapter-{num}",
+                     "token_param": "_",                      # per-request token: copied from the
+                     "page_delay": 600},                      # site's own call if needed
                  "chapter_selector": "li.mchap-item a.mchap-row__primary",
                  "next_selector": 'button[aria-label="Next page"]',
-                 "page_delay": 1500,                          # ms between pages (rate limit)
-                 "total_regex": r"of (\d+) items",           # "Showing 1 to 20 of 394 items"
-                 "challenge_selector": "div.wafcap"},         # "Verify you're human" popup
+                 "num_selector": "nav.npager button.npager__num",   # fallback: the Next button disappears near the end
+                 "page_delay": 1500,
+                 "total_regex": r"of (\d+) items",
+                 "challenge_selector": "div.wafcap",
+                 "launch": True, "profile": "~/cf_chrome",      # run in a self-launched system Chromium
+                 "latest": {"card": ".lrow", "chapter": ".lrow__ch"}},   # "CH.58" on each result card
     "fanfox.net": {"status": "guess", "search": ["/search?title={q}"],
                    "chapter_selector": "#chapterlist a"},
     "m.fanfox.net": {"status": "guess", "mirror_of": "fanfox.net",
@@ -253,6 +263,7 @@ class Series:
     chapters: list[Chapter] = field(default_factory=list)
     fetched: bool = False         # chapters were looked up (only the top N series are)
     note: str = ""                # warning about the chapter list (incomplete, gaps, ...)
+    latest: str = ""              # latest chapter shown on the search listing (fallback when the list is blocked)
 
 
 @dataclass
@@ -268,9 +279,19 @@ class SiteResult:
 class Dbg:
     """Collects a debug report for one site; written to debug/debug_search_<tag>.txt if enabled."""
 
-    def __init__(self, on: bool, tag: str):
+    def __init__(self, on: bool, tag: str, timeout: float = 0):
         self.on, self.tag, self.lines = on, tag, []
         self.warning = ""             # shown in the report next to the site (always, not only --debug)
+        self.t0 = time.time()
+        self.deadline = self.t0 + timeout if timeout else 0
+
+    def say(self, msg: str) -> None:
+        """Progress line, always shown (stderr) and also kept in the debug log."""
+        self.log(msg)
+        print(f"      [{time.time() - self.t0:3.0f}s] {msg}", file=sys.stderr, flush=True)
+
+    def expired(self) -> bool:
+        return bool(self.deadline) and time.time() > self.deadline
 
     def log(self, *a) -> None:
         self.lines.append(" ".join(str(x) for x in a))
@@ -461,6 +482,18 @@ def load(page, url: str, headed: bool, wait_for: str | None = None) -> None:
             pass
 
 
+JS_LATEST = r"""
+(cfg) => {
+  const out = {};
+  for (const card of document.querySelectorAll(cfg.card)) {
+    const a = card.querySelector('a[href]'), ch = card.querySelector(cfg.chapter);
+    if (a && ch) out[new URL(a.href, location.href).pathname.replace(/\/$/, '')] = ch.textContent.trim();
+  }
+  return out;
+}
+"""
+
+
 def search_candidates(page, url: str, host: str, cfg: dict, query: str, args, dbg: Dbg):
     """Load one search URL and return (final_url, candidates, link_count, page_title)."""
     load(page, url, args.headed, cfg.get("result_wait"))
@@ -471,6 +504,17 @@ def search_candidates(page, url: str, host: str, cfg: dict, query: str, args, db
         page.wait_for_timeout(3000)
         raw = ev(page, JS_LINKS, sel)
         cands, scored = pick_candidates(raw, query, host, url, cfg, args.min_score)
+    if cfg.get("latest") and cands:    # remember "latest chapter" from the result cards
+        try:
+            m = ev(page, JS_LATEST, cfg["latest"]) or {}
+            for c in cands:
+                path = urlparse(c.url).path.rstrip("/")
+                t = m.get(path, "")
+                c.latest = (re.search(r"(\d+(?:\.\d+)?)", t) or [None, ""])[1]
+            dbg.log("latest chapter per listing: " + ", ".join(f"{c.title[:30]}={c.latest or '?'}" for c in cands[:5]))
+        except Exception as e:
+            dbg.log(f"latest-chapter read failed: {type(e).__name__}")
+    dbg.say(f"search page loaded: {len(cands)} matching title(s)")
     title = page.title()
     dbg.log(f"search url : {url}", f"final url  : {page.url}", f"page title : {title}",
             f"links on page: {len(raw)}  candidates >= {args.min_score}: {len(cands)}",
@@ -508,6 +552,9 @@ def _chapter_dicts(node) -> list[dict]:
         if isinstance(n, dict):
             stack.extend(n.values())
         elif isinstance(n, list):
+            for i in n:                    # some APIs call it chapter_id / chapterId
+                if isinstance(i, dict) and i.get("id") is None:
+                    i["id"] = i.get("chapter_id", i.get("chapterId"))
             items = [i for i in n if isinstance(i, dict) and i.get("id") is not None
                      and (i.get("number") is not None or i.get("title"))]
             if len(items) > len(best):
@@ -516,18 +563,58 @@ def _chapter_dicts(node) -> list[dict]:
     return best
 
 
-def chapters_from_api(page, url: str, cfg: dict, dbg: Dbg) -> list[Chapter]:
-    """Full chapter list from the site's JSON endpoint (cfg["chapters_api"]); [] on failure."""
+def _api_pages(page, base: str, mid: str, api: dict, token: str, dbg: Dbg) -> list[dict]:
+    """Fetch every page of a paged chapters endpoint; [] if the first page already fails."""
+    paged = "{page}" in api["url"]
+    limits = [api.get("limit", 20)] + ([20] if api.get("limit", 20) != 20 else [])
+    for limit in limits:
+        items: list[dict] = []
+        seen: set = set()
+        for n in range(1, 301 if paged else 2):
+            call = base + (api["url"].replace("{id}", mid).replace("{page}", str(n))
+                           .replace("{limit}", str(limit))) + token
+            resp = ev(page, JS_FETCH, call)
+            dbg.log(f"chapters api: {call} -> HTTP {resp['status']}, {len(resp['text'])} bytes",
+                    f"  starts: {resp['text'][:300]!r}")
+            try:
+                got = _chapter_dicts(json.loads(resp["text"])) if resp["status"] == 200 else []
+            except Exception:
+                got = []
+            if not got:                    # empty page 1 = refused; empty later page = the end
+                break
+            new = [i for i in got if i["id"] not in seen]
+            seen.update(i["id"] for i in new)
+            items += new
+            if not new or len(got) < limit or not paged:
+                break
+            page.wait_for_timeout(api.get("page_delay", 0))
+        if items:
+            return items
+    return []
+
+
+def chapters_from_api(page, url: str, cfg: dict, dbg: Dbg, captured: list[str] | None = None) -> list[Chapter]:
+    """Full chapter list from the site's JSON endpoint (cfg["chapters_api"]); [] on failure.
+    `captured` = URLs of the site's own chapter-API calls, used to copy a per-request token."""
     api = cfg["chapters_api"]
     p = urlparse(url)
-    mid = p.path.rstrip("/").rsplit("/", 1)[-1]
+    last = p.path.rstrip("/").rsplit("/", 1)[-1]
+    if api.get("id_regex"):
+        m = re.search(api["id_regex"], p.path)
+        mid = m.group(1) if m else last
+    else:
+        mid = last
     base = f"{p.scheme}://{p.netloc}"
-    call = base + api["url"].replace("{id}", mid)
     try:
-        resp = ev(page, JS_FETCH, call)
-        dbg.log(f"chapters api: {call} -> HTTP {resp['status']}, {len(resp['text'])} bytes",
-                f"  starts: {resp['text'][:300]!r}")
-        items = _chapter_dicts(json.loads(resp["text"]))
+        items = _api_pages(page, base, mid, api, "", dbg)
+        tp = api.get("token_param")
+        if not items and tp and captured:      # refused without the token: reuse the site's own
+            m = re.search(rf"[?&]{re.escape(tp)}=([^&]+)", captured[-1])
+            if m:
+                dbg.log(f"retrying with the site's own {tp}= token")
+                items = _api_pages(page, base, mid, api, f"&{tp}={m.group(1)}", dbg)
+        if not items and tp and not captured:
+            dbg.log(f"no {tp}= token seen in the page's own requests")
     except Exception as e:
         dbg.log(f"chapters api failed: {type(e).__name__}: {e}")
         return []
@@ -546,7 +633,8 @@ def chapters_from_api(page, url: str, cfg: dict, dbg: Dbg) -> list[Chapter]:
             val = float(n)
         except ValueError:
             continue
-        curl = base + api["chapter_url"].replace("{id}", mid).replace("{cid}", str(it["id"]))
+        curl = base + (api["chapter_url"].replace("{id}", mid).replace("{slug}", last)
+                       .replace("{cid}", str(it["id"])).replace("{num}", n.replace(".", "-")))
         out.setdefault(n, Chapter(n, val, curl, str(it.get("title", ""))))
     dbg.log(f"chapters api: {len(items)} entries -> {len(out)} distinct chapter numbers")
     return sorted(out.values(), key=lambda c: c.value)
@@ -560,9 +648,72 @@ def challenge_up(page, cfg: dict) -> bool:
         return False
 
 
+def _turnstile_box(page, dbg: Dbg):
+    """Bounding box of the Cloudflare checkbox iframe. It is nested inside the site's own
+    same-origin frame (/@waf/challenge), so look through page.frames, not the popup's iframes."""
+    urls = []
+    for fr in page.frames:
+        urls.append(fr.url)
+        if "challenges.cloudflare.com" in fr.url:
+            try:
+                box = fr.frame_element().bounding_box()
+                if box and box["width"] > 50:
+                    return box
+            except Exception:
+                pass
+    dbg.log("no Cloudflare checkbox frame found; frames: " + ", ".join(u[:60] for u in urls))
+    return None
+
+
+def _verify_failed(page) -> bool:
+    for fr in page.frames:
+        if "challenges.cloudflare.com" in fr.url:
+            try:
+                if fr.get_by_text("Verification failed").count() > 0:
+                    return True
+            except Exception:
+                pass
+    return False
+
+
+def try_click_turnstile(page, cfg: dict, dbg: Dbg, secs: int = 20) -> bool:
+    """Click the Cloudflare checkbox inside the popup (by coordinates). True if the popup went away."""
+    t0 = time.time()
+    clicked = 0
+    while challenge_up(page, cfg) and time.time() - t0 < secs:
+        if clicked >= 1 and _verify_failed(page):
+            dbg.log("Cloudflare says 'Verification failed': this browser is being flagged as automated")
+            break
+        try:
+            box = _turnstile_box(page, dbg) if clicked < 3 else None
+            if box and (clicked == 0 or time.time() - t0 > 7 * clicked):
+                x, y = box["x"] + 30, box["y"] + box["height"] / 2
+                page.mouse.move(x - 60, y + 20, steps=8)
+                page.mouse.move(x, y, steps=12)
+                page.wait_for_timeout(300)
+                page.mouse.click(x, y)
+                clicked += 1
+                dbg.log(f"clicked the verify checkbox at ({x:.0f},{y:.0f}) (try {clicked})")
+        except Exception as e:
+            if "closed" in str(e).lower():
+                raise
+            dbg.log(f"checkbox click failed: {type(e).__name__}: {str(e).splitlines()[0][:100]}")
+        page.wait_for_timeout(1000)
+    gone = not challenge_up(page, cfg)
+    dbg.log("auto-click: popup " + ("gone" if gone else "still up"))
+    return gone
+
+
 def solve_challenge(page, cfg: dict, headed: bool, dbg: Dbg) -> bool:
-    """A 'verify you're human' popup is up. Headed: wait for the person to solve it. True if gone."""
+    """A 'verify you're human' popup is up. Try clicking its checkbox; if that fails and the run
+    is headed, wait for the person to solve it. True if gone."""
+    dbg.say("clicking the verify box ...")
+    if try_click_turnstile(page, cfg, dbg, 20 if not headed else 12):
+        page.wait_for_timeout(2000)
+        return True
     if not headed:
+        dbg.say("verify box did not clear. Cloudflare flags headless browsers: install Xvfb "
+                "(Arch: sudo pacman -S xorg-server-xvfb) or add --headed")
         return False
     print("  security check on the page: solve it in the browser window "
           "(waiting up to 5 minutes) ...", file=sys.stderr, flush=True)
@@ -574,6 +725,8 @@ def solve_challenge(page, cfg: dict, headed: bool, dbg: Dbg) -> bool:
     t0 = time.time()
     while challenge_up(page, cfg) and time.time() - t0 < 300:
         page.wait_for_timeout(1000)
+    if dbg.deadline:
+        dbg.deadline += time.time() - t0
     gone = not challenge_up(page, cfg)
     dbg.log("security check " + ("solved" if gone else "still up after 5 minutes"))
     if gone:
@@ -594,12 +747,25 @@ def collect_pages(page, cfg: dict, dbg: Dbg, headed: bool = False, max_pages: in
                 return True
         return False
 
-    def click_next() -> bool | None:
+    def click_number(target: int) -> bool:
+        """No 'next' button (comix.to drops it near the end): click the numbered button instead."""
+        sel = cfg.get("num_selector")
+        if not sel:
+            return False
+        try:
+            return bool(page.evaluate("""([sel, t]) => {
+                const b = [...document.querySelectorAll(sel)].find(e => e.textContent.trim() === String(t));
+                if (!b || b.disabled) return false;
+                b.scrollIntoView({block: 'center'}); b.click(); return true; }""", [sel, target]))
+        except Exception:
+            return False
+
+    def click_next(cur: int = 0) -> bool | None:
         """True = clicked, False = no usable button (last page), None = click failed."""
         try:
             nxt = page.locator(cfg["next_selector"]).first
             if nxt.count() == 0:
-                return False
+                return click_number(cur + 1) if cur else False
             # click from inside the page: a real mouse click can be blocked by a sticky header or
             # overlay sitting on top of the pager (comix.to), which shows up as a click timeout
             return bool(nxt.evaluate("""e => {
@@ -636,21 +802,29 @@ def collect_pages(page, cfg: dict, dbg: Dbg, headed: bool = False, max_pages: in
         seen.update(l["href"] for l in new)
         raw += new
         dbg.log(f"list page {n}: {len(links)} links, {len(new)} new")
+        if n == 1 or n % 3 == 0:
+            dbg.say(f"chapter list page {n}: {len(raw)}" + (f" of {total}" if total else "") + " rows so far")
         if not new:
+            break
+        if dbg.expired():
+            stopped = f"site time limit reached after list page {n} (raise --site-timeout)"
+            dbg.log(stopped)
             break
         if cfg.get("page_delay"):
             page.wait_for_timeout(cfg["page_delay"])
         if total and len(raw) >= total:
             break
-        clicked = click_next()
+        clicked = click_next(n)
         if clicked is not True:
+            dbg.log(f"list page {n}: no usable next button "
+                    f"({'missing/disabled' if clicked is False else 'click failed'}); stopping")
             break
         if wait_change(key, 6):
             continue
         # the next page never came: a security popup, or just slow
         if challenge_up(page, cfg):
             if solve_challenge(page, cfg, headed, dbg):
-                if wait_change(key, 8) or (click_next() is True and wait_change(key, 8)):
+                if wait_change(key, 8) or (click_next(n) is True and wait_change(key, 8)):
                     continue
                 stopped = f"list stopped after page {n} even after the security check"
             else:
@@ -672,7 +846,29 @@ def get_chapters(page, url: str, cfg: dict, args, dbg: Dbg) -> list[Chapter]:
     cu = cfg.get("chapters_url")
     target = re.sub(cu[0], cu[1], url) if cu else url
     dbg.log("", f"== series page: {target}")
-    load(page, target, args.headed, cfg.get("series_wait"))
+    dbg.say("opening the series page")
+    captured: list[str] = []
+    api_hint = (cfg.get("chapters_api") or {}).get("token_param")
+    handler = (lambda r: captured.append(r.url) if "/chapters" in r.url and f"{api_hint}=" in r.url else None)
+    if api_hint:
+        page.on("request", handler)
+    try:
+        load(page, target, args.headed, cfg.get("series_wait"))
+    except Exception:
+        if api_hint:
+            page.remove_listener("request", handler)
+        raise
+    if cfg.get("challenge_selector"):          # comix: the chapter API answers 403 until this is solved
+        for _ in range(24):                    # the popup can appear a moment after load
+            if challenge_up(page, cfg):
+                break
+            page.wait_for_timeout(250)
+        if challenge_up(page, cfg):
+            dbg.say("security check popup is up; trying to pass it")
+            if not solve_challenge(page, cfg, args.headed, dbg):
+                dbg.warning = ("a security check is blocking the chapter list; re-run with --headed "
+                               "--chrome --profile cf_profile (tick the box once; later runs reuse it)")
+            dbg.snap(page, "after_challenge")
     for _ in range(3):                 # expand "show all chapters" style lists
         n = ev(page, JS_EXPAND)
         dbg.log(f"expand clicks: {n}")
@@ -683,11 +879,11 @@ def get_chapters(page, url: str, cfg: dict, args, dbg: Dbg) -> list[Chapter]:
     if args.debug:
         dbg.snap(page, "series")          # after expanding; re-snapped below if links are read
     if cfg.get("chapters_api"):
-        chapters = chapters_from_api(page, page.url, cfg, dbg)
+        chapters = chapters_from_api(page, page.url, cfg, dbg, captured)
         if chapters:
             dbg.snap(page, "series")
             return chapters
-        dbg.log("falling back to the chapter links on the page")
+        dbg.say("chapter API refused us; reading the on-page chapter list instead")
     if cfg.get("next_selector"):
         raw = collect_pages(page, cfg, dbg, args.headed)
     else:
@@ -789,7 +985,7 @@ def coverage_note(chs: list[Chapter]) -> str:
 def run_site(ctx, domain: str, query: str, args) -> SiteResult:
     cfg = site_cfg(domain)
     res = SiteResult(domain, cfg.get("status", "guess"))
-    dbg = Dbg(args.debug, site_tag("https://" + domain))
+    dbg = Dbg(args.debug, site_tag("https://" + domain), getattr(args, "site_timeout", 0))
     t0 = time.time()
     try:
         if cfg.get("handler") == "mangadex":
@@ -799,6 +995,8 @@ def run_site(ctx, domain: str, query: str, args) -> SiteResult:
     except Exception as e:
         first = (str(e).splitlines() or [""])[0]
         res.error = f"{type(e).__name__}: {first}"[:220]
+        if "TargetClosed" in type(e).__name__:
+            res.error = "the browser window was closed (or crashed) during the run; leave it open until the run ends"
         dbg.log(traceback.format_exc())
     for s in res.series:
         if s.fetched and s.chapters:
@@ -885,6 +1083,8 @@ def print_report(results: list[SiteResult], query: str, args) -> None:
                   f"{s.title} ({s.score:.2f}){flag}")
             if s.fetched and not s.chapters:
                 print(f"{'':>13}series found but no chapter links read: {s.url}")
+                if s.latest:
+                    print(f"{'':>13}the site's own listing shows latest chapter {s.latest} (so roughly 1-{s.latest})")
             if s.note:
                 print(f"{'':>13}! {s.note}")
             for o in r.series[1:]:
@@ -918,7 +1118,7 @@ def to_json(results: list[SiteResult]) -> list[dict]:
             "domain": r.domain, "status": r.status, "error": r.error, "search_url": r.search_url,
             "series": [{
                 "title": s.title, "url": s.url, "score": round(s.score, 3), "fetched": s.fetched,
-                "chapter_count": len(s.chapters), "note": s.note,
+                "chapter_count": len(s.chapters), "note": s.note, "latest_listed": s.latest,
                 "chapters": [{"number": c.num, "url": c.url} for c in s.chapters],
             } for s in r.series],
         })
@@ -939,19 +1139,131 @@ def select_sites(names: str | None, include_mirrors: bool) -> list[str]:
             and (include_mirrors or not site_cfg(d).get("mirror_of"))]
 
 
+def _find_browser(path: str | None) -> str | None:
+    import shutil
+    for c in ([path] if path else []) + ["chromium", "google-chrome-stable", "google-chrome",
+                                        "chrome", "brave", "brave-browser", "chromium-browser"]:
+        if c and (shutil.which(c) or Path(c).is_file()):
+            return shutil.which(c) or c
+    return None
+
+
+def launch_for_cdp(args):
+    """Start the system Chromium/Chrome ourselves (own profile dir, remote-debugging port) and
+    return (process, cdp_url). Same thing as starting it by hand, but headless and automatic."""
+    import socket
+    import subprocess
+    import urllib.request
+    exe = _find_browser(getattr(args, "browser_path", None))
+    if not exe:
+        raise SystemExit("--launch: no chromium/chrome/brave found on PATH; give --browser-path /path/to/it")
+    with socket.socket() as so:
+        so.bind(("127.0.0.1", 0))
+        port = so.getsockname()[1]
+    prof = Path(args.profile or "~/cf_chrome").expanduser().resolve()
+    import os
+    import shutil
+    cmd = [exe, f"--remote-debugging-port={port}", f"--user-data-dir={prof}",
+           "--no-first-run", "--no-default-browser-check", "--disable-background-networking"]
+    env, extra = None, []
+    if not args.headed:
+        # Cloudflare fingerprints headless Chromium and fails the check. A normal (headed) browser
+        # on a virtual display (Xvfb) passes, and nothing shows on your screen.
+        xvfb = shutil.which("Xvfb")
+        if xvfb:
+            xp = subprocess.Popen([xvfb, "-displayfd", "1", "-screen", "0", "1280x2000x24", "-nolisten", "tcp"],
+                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+            num = (xp.stdout.readline() or "").strip()
+            if num.isdigit():
+                extra.append(xp)
+                env = {k: v for k, v in os.environ.items() if k != "WAYLAND_DISPLAY"}
+                env["DISPLAY"] = f":{num}"
+                cmd += ["--ozone-platform=x11", "--window-size=1280,2000", "--window-position=0,0"]
+            else:
+                xp.terminate()
+        if env is None:
+            print("      (no Xvfb found: using headless, which Cloudflare often rejects. "
+                  "Arch: sudo pacman -S xorg-server-xvfb)", file=sys.stderr)
+            cmd += ["--headless=new", "--window-size=1280,2000",
+                    "--user-agent=" + UA.replace("HeadlessChrome", "Chrome")]
+    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
+    extra.append(proc)
+
+    class _Group:
+        def terminate(self):
+            for q in reversed(extra):
+                try:
+                    q.terminate()
+                except Exception:
+                    pass
+    url = f"http://127.0.0.1:{port}"
+    for _ in range(80):
+        try:
+            urllib.request.urlopen(url + "/json/version", timeout=1).read()
+            return _Group(), url
+        except Exception:
+            if proc.poll() is not None:
+                _Group().terminate()
+                raise SystemExit(f"--launch: {exe} exited at once (is another instance using {prof}?)")
+            time.sleep(0.25)
+    _Group().terminate()
+    raise SystemExit("--launch: browser did not open its debugging port")
+
+
+from contextlib import contextmanager
+
+
+@contextmanager
+def site_context(pw, ctx, domain: str, args):
+    """The browser context to use for one site. Sites flagged "launch" in SEARCH get their own
+    system Chromium (started + stopped here) unless --cdp / --launch / --no-launch say otherwise."""
+    cfg = site_cfg(domain)
+    if (not cfg.get("launch") or getattr(args, "cdp", None) or getattr(args, "launch", False)
+            or getattr(args, "no_launch", False)):
+        yield ctx
+        return
+    sub = argparse.Namespace(**vars(args))
+    sub.profile = cfg.get("profile", "~/cf_chrome")
+    try:
+        proc, url = launch_for_cdp(sub)
+    except SystemExit as e:
+        print(f"      (auto-launch skipped: {e}; using the default browser)", file=sys.stderr)
+        yield ctx
+        return
+    br = None
+    try:
+        br = pw.chromium.connect_over_cdp(url)
+        yield br.contexts[0] if br.contexts else br.new_context()
+    finally:
+        try:
+            if br:
+                br.close()
+        finally:
+            proc.terminate()
+
+
 def open_browser(pw, args):
     # Headed: use the window's real size. manga_dl's 3000px-tall viewport is for scrolling
     # readers; in a visible window it pushes centred popups (security checks) far below the
     # screen where they can't be seen or clicked.
+    cdp = getattr(args, "cdp", None)
+    if cdp:                                   # attach to a Chrome you started yourself
+        browser = pw.chromium.connect_over_cdp(cdp)
+        ctx = browser.contexts[0] if browser.contexts else browser.new_context()
+        return browser, ctx
+    chrome = getattr(args, "chrome", False)   # installed Google Chrome, no fake UA / automation flag
+    kw = {"channel": "chrome", "ignore_default_args": ["--enable-automation"]} if chrome else {}
+    ua = {} if chrome else {"user_agent": UA}
     view = {"no_viewport": True} if args.headed else {"viewport": VIEWPORT}
     if args.profile:
         ctx = pw.chromium.launch_persistent_context(
-            str(args.profile), headless=not args.headed, user_agent=UA, args=BROWSER_ARGS, **view)
+            str(args.profile), headless=not args.headed, args=BROWSER_ARGS, **ua, **kw, **view)
         browser = None
     else:
-        browser = pw.chromium.launch(headless=not args.headed, args=BROWSER_ARGS)
-        ctx = browser.new_context(user_agent=UA, **view)
-    ctx.add_init_script(HIDE_WEBDRIVER)
+        browser = pw.chromium.launch(headless=not args.headed, args=BROWSER_ARGS, **kw)
+        ctx = browser.new_context(**ua, **view)
+    if not chrome:
+        ctx.add_init_script(HIDE_WEBDRIVER)
     return browser, ctx
 
 
@@ -959,24 +1271,35 @@ def search_all(query: str, sites: list[str] | None = None, *, headed: bool = Fal
                debug: bool = False, profile: str | None = None, min_score: float = MIN_SCORE,
                max_results: int = MAX_RESULTS, series_per_site: int = SERIES_PER_SITE,
                include_mirrors: bool = False, links: bool = False,
-               stop_after: int = STOP_AFTER) -> list[SiteResult]:
+               stop_after: int = STOP_AFTER, chrome: bool = False,
+               cdp: str | None = None, launch: bool = False,
+               browser_path: str | None = None, no_launch: bool = False,
+               site_timeout: float = 240) -> list[SiteResult]:
     """Search every (or the given) supported site; returns one SiteResult per site.
     Stops early once `stop_after` sites have a match (0 = search them all), so the list can
     be shorter than the number of sites."""
     args = argparse.Namespace(headed=headed, debug=debug, profile=profile, min_score=min_score,
-                              max_results=max_results, series_per_site=series_per_site, links=links)
+                              max_results=max_results, series_per_site=series_per_site, links=links,
+                              chrome=chrome, cdp=cdp, launch=launch, browser_path=browser_path,
+                              no_launch=no_launch, site_timeout=site_timeout)
     known = [row["domain"] for row in supported_sites()]
     if sites and all(s in known for s in sites):      # already exact domains (as main() passes):
         domains = list(sites)                         # don't substring-match m.fanfox.net back in
     else:
         domains = select_sites(",".join(sites) if sites else None, include_mirrors)
     results = []
+    proc = None
+    if getattr(args, "launch", False) and not getattr(args, "cdp", None):
+        proc, args.cdp = launch_for_cdp(args)
     with sync_playwright() as pw:
-        browser, ctx = open_browser(pw, args)
+        explicit = bool(args.cdp or args.launch or args.no_launch)
+        need_default = explicit or any(not site_cfg(d).get("launch") for d in domains)
+        browser, ctx = open_browser(pw, args) if need_default else (None, None)
         try:
             for i, d in enumerate(domains, 1):
                 print(f"[{i}/{len(domains)}] {d} ...", file=sys.stderr, flush=True)
-                r = run_site(ctx, d, query, args)
+                with site_context(pw, ctx, d, args) as sctx:
+                    r = run_site(sctx, d, query, args)
                 tail = r.error or (f"{len(r.series)} match(es)"
                                    + (f", {len(r.series[0].chapters)} chapters" if r.series and r.series[0].fetched else ""))
                 print(f"      {tail}  ({r.seconds:.0f}s)", file=sys.stderr)
@@ -988,7 +1311,12 @@ def search_all(query: str, sites: list[str] | None = None, *, headed: bool = Fal
                           file=sys.stderr)
                     break
         finally:
-            (browser or ctx).close()
+            try:
+                if browser or ctx:
+                    (browser or ctx).close()
+            finally:
+                if proc:
+                    proc.terminate()
     return results
 
 
@@ -1011,6 +1339,19 @@ def main() -> None:
     ap.add_argument("--min-score", type=float, default=MIN_SCORE)
     ap.add_argument("--headed", action="store_true")
     ap.add_argument("--profile", metavar="DIR")
+    ap.add_argument("--chrome", action="store_true",
+                    help="use installed Google Chrome (real UA, no automation flag); Cloudflare's "
+                         "checkbox is far likelier to pass than in Playwright's Chromium")
+    ap.add_argument("--cdp", metavar="URL",
+                    help="attach to a Chrome you started yourself, e.g. http://127.0.0.1:9222")
+    ap.add_argument("--launch", action="store_true",
+                    help="start the system Chromium/Chrome/Brave yourself-style (headless unless --headed) "
+                         "and attach to it; profile dir = --profile (default cf_chrome)")
+    ap.add_argument("--no-launch", action="store_true",
+                    help="don't auto-launch the system Chromium for sites that want it (comix.to)")
+    ap.add_argument("--site-timeout", type=float, default=240, metavar="SECS",
+                    help="max seconds per site for the chapter list, 0 = no limit (default 240)")
+    ap.add_argument("--browser-path", metavar="EXE", help="browser binary for --launch")
     ap.add_argument("--debug", action="store_true")
     ap.add_argument("--probe", action="store_true",
                     help="with --sites SITE: try every search-URL pattern and report which work")
@@ -1046,7 +1387,9 @@ def main() -> None:
 
     print(f"Searching {len(domains)} site(s) for {query!r} ...", file=sys.stderr)
     results = search_all(query, domains, headed=args.headed, debug=args.debug,
-                         profile=args.profile, min_score=args.min_score,
+                         profile=args.profile, chrome=args.chrome, cdp=args.cdp, launch=args.launch,
+                         browser_path=args.browser_path, no_launch=args.no_launch,
+                         site_timeout=args.site_timeout, min_score=args.min_score,
                          max_results=args.max_results, series_per_site=args.series_per_site,
                          include_mirrors=True, links=args.links, stop_after=args.stop_after)
     print_report(results, query, args)
