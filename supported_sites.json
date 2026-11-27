@@ -136,7 +136,7 @@
       "mode": "paged",
       "status": {
         "download": "working",
-        "search": "guess"
+        "search": "working"
       },
       "example": "https://www.mangago.me/read-manga/the_hunter_s_gonna_lay_low/uu/br_chapter-262519/pg-1/",
       "notes": "one page per URL (pg-N); count from total_pages"

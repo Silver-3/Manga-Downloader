@@ -189,7 +189,7 @@ SEARCH: dict[str, dict] = {
                      "num_selector": "nav.npager button.npager__num",   # fallback if Next disappears
                      "page_delay": 600,
                      "number_from": "text2"},     # "Ch. 21" runs into the title: "Ch. 2170 ..."
-    "mangago.me": {"status": "guess", "host": "www.mangago.me",
+    "mangago.me": {"status": "working", "host": "www.mangago.me",
                    "search": ["/r/l_search/?name={q}"],
                    "chapter_selector": "#chapter_table a",
                    "number_from": "text"},            # hrefs hold a chapter ID, not the number
