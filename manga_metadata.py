@@ -143,6 +143,17 @@ META: dict[str, dict] = {
         "author_selector": ".detail-info-right-say a",
         "status_selector": ".detail-info-right-title-tip",
     },
+    # same engine as fanfox.net (identical class names): the visible synopsis is cut off with "...",
+    # the hidden .fullcontent has the whole text. The "Webtoons" genre also adds Long Strip.
+    # Built from debug_meta_mangahere_cc.html, not re-run yet.
+    "mangahere.cc": {
+        "status": "working", "no_expand": True,
+        "title_selector": ".detail-info-right-title-font",
+        "description_selector": ".fullcontent",
+        "genre_selector": ".detail-info-right-tag-list a",
+        "author_selector": ".detail-info-right-say a",
+        "status_selector": ".detail-info-right-title-tip",
+    },
     # no selectors needed: title, genres (JSON-LD, incl. the "Webtoon" tag that adds Long Strip), authors
     # and description are all read from the page's JSON-LD / meta tags
     "mangaball.com": {"status": "working"},
