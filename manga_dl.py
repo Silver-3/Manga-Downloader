@@ -97,7 +97,7 @@ MIN_SIDE = 300          # ignore images smaller than this (logos, icons, ads); 0
 # page is in view (and lazy-loads) per scroll step.
 VIEWPORT = {"width": 1280, "height": 3000}
 SCROLL_FRACTION = 0.9   # fraction of the viewport to scroll per tick
-SCROLL_PAUSE = 0.2      # seconds to let things settle after each tick
+SCROLL_PAUSE = 0.1      # seconds to let things settle after each tick
 SETTLE_PASSES = 4       # stop after this many bottom-of-page checks with nothing new
 MAX_SECONDS = 300       # hard cap on the scroll phase
 CHAPTER_DIGITS = 2      # zero-pad chapter number to this many digits (1 -> 01)
