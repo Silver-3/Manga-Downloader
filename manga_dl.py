@@ -16,7 +16,7 @@ USAGE
 OPTIONS
     -o, --out DIR      where the .cbz files go (default: current directory)
     -l, --list FILE    read URLs from a text file as well as the command line
-    --debug            print progress and write debug_<domain>.txt / .png / .html
+    --debug            print progress and write debug/debug_<domain>.txt / .png / .html
                        (send the .txt when a site misbehaves; it is small and has
                        everything needed to write a site config)
     --headed           show the browser window (also needed to click a Cloudflare check)
@@ -61,7 +61,7 @@ HOW IT WORKS
                            by position on the page.
 
 ADDING A SITE
-    1. python manga_dl.py URL --debug      (writes debug_<domain>.txt)
+    1. python manga_dl.py URL --debug      (writes debug/debug_<domain>.txt)
     2. In the .txt, find the page images' class/id/attribute and add to SITES:
            "example.com": {"selector": "img.page", "title_strip": [r"\s*\|\s*Example$"]}
        Keys: selector, title_strip, title_js, title_pattern, url_chapter, query, group,
@@ -88,6 +88,8 @@ from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 from playwright.sync_api import sync_playwright
+
+DEBUG_DIR = Path("debug")      # --debug files (txt/png/html) go here; created when needed
 
 # ---- tunables ---------------------------------------------------------------
 MIN_SIDE = 300          # ignore images smaller than this (logos, icons, ads); 0 if site has a selector
@@ -928,8 +930,9 @@ def download_chapter(url: str, out_dir: str | Path = ".", headed: bool = False,
             print(f"WARNING: expected {expected} pages but got {len(pages)}", file=sys.stderr)
 
         if debug:
-            page.screenshot(path=f"debug_{tag}.png", full_page=False)
-            Path(f"debug_{tag}.html").write_text(page.content(), encoding="utf-8")
+            DEBUG_DIR.mkdir(exist_ok=True)
+            page.screenshot(path=str(DEBUG_DIR / f"debug_{tag}.png"), full_page=False)
+            (DEBUG_DIR / f"debug_{tag}.html").write_text(page.content(), encoding="utf-8")
             try:
                 rep = page.evaluate(JS_DESCRIBE)
             except Exception as e:
@@ -946,8 +949,8 @@ def download_chapter(url: str, out_dir: str | Path = ".", headed: bool = False,
                 "", f"== canvases ({len(rep['canvases'])}) ==", *rep["canvases"],
                 "", f"== visible overlays/popups ({len(rep['overlays'])}) ==", *rep["overlays"],
             ]
-            Path(f"debug_{tag}.txt").write_text("\n".join(lines), encoding="utf-8")
-            print(f"debug files: debug_{tag}.txt / .png / .html", file=sys.stderr)
+            (DEBUG_DIR / f"debug_{tag}.txt").write_text("\n".join(lines), encoding="utf-8")
+            print(f"debug files: {DEBUG_DIR}/debug_{tag}.txt / .png / .html", file=sys.stderr)
         if browser:
             browser.close()
         else:
@@ -965,7 +968,7 @@ def download_chapter(url: str, out_dir: str | Path = ".", headed: bool = False,
         ordered = list(net_images.values())
     if not ordered:
         raise RuntimeError(
-            f"No pages found. Re-run with --debug and send debug_{tag}.txt / .png / .html "
+            f"No pages found. Re-run with --debug and send debug/debug_{tag}.txt / .png / .html "
             "(Cloudflare challenge? different reader layout?)."
         )
 
@@ -989,7 +992,7 @@ def main() -> None:
     ap.add_argument("--profile", metavar="DIR",
                     help="keep browser cookies in DIR between runs (reuses a solved Cloudflare check)")
     ap.add_argument("--debug", action="store_true",
-                    help="print progress; write debug_<domain>.txt/.png/.html per site")
+                    help="print progress; write debug/debug_<domain>.txt/.png/.html per site")
     ap.add_argument("--sites", action="store_true", help="list supported sites and exit")
     ap.add_argument("--write-sites", nargs="?", const="supported_sites.json", metavar="FILE",
                     help="write the supported-site list as JSON (default supported_sites.json) and exit")
