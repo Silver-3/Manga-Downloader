@@ -98,7 +98,7 @@ PID=()
 cleanup() {
   local p
   for p in "${PID[@]}"; do [[ -n $p ]] && kill "$p" 2>/dev/null; done
-  printf '\e[?25h'
+  printf '\e[?25h\e[?7h'
   [[ -n $LOGTMP ]] && rm -rf "$LOGTMP"
   [[ -n $JSON ]] && rm -f "$JSON"
   [[ -n $METAJSON ]] && rm -f "$METAJSON"
@@ -219,7 +219,7 @@ open_url() {  # open a link in the default browser; returns 1 if there is no way
 }
 pick_source() {
   local cur=0 n=${#SRC_DOM[@]} i line note=""
-  printf '\e[?25l'
+  printf '\e[?25l\e[?7l'
   LINES_SHOWN=0
   while :; do
     frame_start
@@ -245,12 +245,12 @@ pick_source() {
       $'\e[B'|$'\eOB'|j) (( cur < n - 1 )) && cur=$((cur + 1)) ;;
       [1-9]) (( KEY <= n )) && { cur=$((KEY - 1)); break; } ;;
       '') break ;;
-      q|$'\e') frame_erase; printf '\e[?25h'; exit 0 ;;
+      q|$'\e') frame_erase; printf '\e[?25h\e[?7h'; exit 0 ;;
     esac
   done
   SRC_PICK=$cur
   frame_erase
-  printf '\e[?25h'
+  printf '\e[?25h\e[?7h'
 }
 pick_source
 
@@ -287,7 +287,7 @@ SEL=()
 pick_chapters() {
   local cur=0 top=0 view i mark msg="" cnt
   for ((i = 0; i < TOTAL; i++)); do SEL[i]=1; done      # everything ticked: Enter = download all
-  printf '\e[?25l'
+  printf '\e[?25l\e[?7l'
   LINES_SHOWN=0
   while :; do
     frame_start
@@ -322,11 +322,11 @@ pick_chapters() {
       a|A) if (( cnt == TOTAL )); then for ((i = 0; i < TOTAL; i++)); do SEL[i]=0; done
            else for ((i = 0; i < TOTAL; i++)); do SEL[i]=1; done; fi ;;
       '') if (( cnt > 0 )); then break; else msg="Nothing selected - tick at least one chapter."; fi ;;
-      q|$'\e') frame_erase; printf '\e[?25h'; exit 0 ;;
+      q|$'\e') frame_erase; printf '\e[?25h\e[?7h'; exit 0 ;;
     esac
   done
   frame_erase
-  printf '\e[?25h'
+  printf '\e[?25h\e[?7h'
 }
 pick_chapters
 
@@ -420,7 +420,12 @@ render_progress() {
   end=$((start + view))
   frame_start
   emit ""
-  emit "${BOLD}Series title: $(fit "$SERIES_TITLE" $((COLS - 16)))${RST}  ${DIM}($SOURCE -> $DL_DIR)${RST}"
+  local suffix="  ($SOURCE -> $DL_DIR)" avail=$((COLS - 15))
+  if (( avail - ${#suffix} >= 12 )); then
+    emit "${BOLD}Series title: $(fit "$SERIES_TITLE" $((avail - ${#suffix})))${RST}${DIM}${suffix}${RST}"
+  else
+    emit "${BOLD}Series title: $(fit "$SERIES_TITLE" $avail)${RST}"
+  fi
   emit ""
   for ((i = start; i < end; i++)); do
     label="Chapter $(pad_num "${DL_NUM[i]}")"
@@ -484,7 +489,7 @@ finish_job() {
   PID[i]=""
 }
 
-printf '\e[?25l'
+printf '\e[?25l\e[?7l'
 LINES_SHOWN=0
 next=0; running=0; finished=0
 while (( finished < N )); do
@@ -500,7 +505,7 @@ while (( finished < N )); do
   FR=$((FR + 1))
   sleep 0.15
 done
-printf '\e[?25h'
+printf '\e[?25h\e[?7h'
 
 # ---- 5-retry. second chances for failed chapters -----------------------------
 # "No pages found" after a burst of quick downloads is usually the site throttling us. Wait, then retry
