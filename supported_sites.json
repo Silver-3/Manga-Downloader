@@ -67,6 +67,17 @@
       "notes": ""
     },
     {
+      "domain": "en-thunderscans.com",
+      "mode": "browser",
+      "status": {
+        "download": "working",
+        "search": "working",
+        "metadata": "working"
+      },
+      "example": "https://en-thunderscans.com/i-died-999999-times-infinite-level-up-with-invulnerability-skills-chapter-1/",
+      "notes": "MangaReader theme; reader images are JS-injected into #readerarea"
+    },
+    {
       "domain": "fanfox.net",
       "mode": "browser",
       "status": {

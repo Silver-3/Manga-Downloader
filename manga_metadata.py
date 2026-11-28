@@ -270,6 +270,18 @@ META: dict[str, dict] = {
         "year_selector": "div.properties a[href^='/year/']",
         "type_selector": "div.properties a[href*='lang=']",
     },
+    # MangaReader (WordPress) theme. Series page shows Type / Status / Released / Author as .imptdt blocks
+    # (label + <i>value</i>) in that order, genres as /genres/<x>/ links. Confirmed by a real run (title, genres, description, author, status, year, type).
+    "en-thunderscans.com": {
+        "status": "working", "no_expand": True,
+        "title_selector": "h1.entry-title",
+        "description_selector": ".entry-content[itemprop='description'], .entry-content",
+        "genre_selector": ".mgen a",
+        "type_selector": ".tsinfo .imptdt:nth-child(1) i",
+        "status_selector": ".tsinfo .imptdt:nth-child(2) i",
+        "year_selector": ".tsinfo .imptdt:nth-child(3) i",
+        "author_selector": ".tsinfo .imptdt:nth-child(4) i",
+    },
     # mobile copy of fanfox.net, never looked up (see also manga_search.py)
     "m.fanfox.net": {"status": "guess", "mirror_of": "fanfox.net"},
     "atsu.moe": {"status": "working", "no_expand": True, "page_json": "mangaPage"},

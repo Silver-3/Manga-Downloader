@@ -1,15 +1,15 @@
-
 # Manga Downloader
 
 A manga downloader made using python and indexes 15+ sites
 
 # Sites progress
 
-## Downloader (20/20)
+## Downloader (21/21)
 - asurascans.com: working
 - atsu.moe: working
 - bato1.co.uk: working
 - coffeemanga.net: working
+- en-thunderscans.com: working
 - comix.to: working
 - fanfox.net: working
 - m.fanfox.net: working
@@ -24,14 +24,15 @@ A manga downloader made using python and indexes 15+ sites
 - mangaplus.shueisha.co.jp: working
 - mgeko.cc: working
 - toonkotsu.com: working
-- weebcenteral.com: working
+- weebcentral.com: working
 - zazamanga.com: working
 
-## Metadata (19/19)
+## Metadata (20/20)
 - asurascans.com: working
 - atsu.moe: working
 - bato1.co.uk: working
 - coffeemanga.net: working
+- en-thunderscans.com: working
 - comix.to: working
 - fanfox.net: working
 - mangaball.com: working
@@ -45,15 +46,16 @@ A manga downloader made using python and indexes 15+ sites
 - mangaplus.shueisha.co.jp: working
 - mgeko.cc: working
 - toonkotsu.com: working
-- weebcenteral.com: working
+- weebcentral.com: working
 - zazamanga.com: working
 
 
-## Searcher (19/19)
+## Searcher (20/20)
 - asurascans.com: working
 - atsu.moe: working
 - bato1.co.uk: working
 - coffeemanga.net: working
+- en-thunderscans.com: working
 - comix.to: working
 - fanfox.net: working
 - mangaball.com: working
@@ -67,5 +69,5 @@ A manga downloader made using python and indexes 15+ sites
 - mangaplus.shueisha.co.jp: working
 - mgeko.cc: working
 - toonkotsu.com: working
-- weebcenteral.com: working
+- weebcentral.com: working
 - zazamanga.com: working

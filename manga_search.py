@@ -184,6 +184,13 @@ SEARCH: dict[str, dict] = {
                       "number_from": "text",
                       "page_delay": 600,
                       "launch": True, "profile": "~/cf_chrome"},
+    # MangaReader (WordPress) theme, search is plain /?s= (no post_type). Results are cards whose link
+    # carries the title in title="...". The series page lists chapters in #chapterlist; the link text is
+    # "Chapter 26 April 10, 2025", so the number is read from the href (.../<slug>-chapter-26/).
+    # Confirmed by a real run.
+    "en-thunderscans.com": {"status": "working", "search": ["/?s={q}"],
+                            "chapter_selector": "#chapterlist a",
+                            "number_from": "href"},
     "fanfox.net": {"status": "working", "search": ["/search?title={q}"],
                    "chapter_selector": "#chapterlist a"},
     # mobile copy of fanfox.net: never searched (its search page finds nothing and it just waits)

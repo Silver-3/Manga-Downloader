@@ -84,6 +84,8 @@ import base64
 import json
 import os
 import re
+import statistics
+import struct
 import sys
 import time
 import traceback
@@ -252,6 +254,16 @@ SITES = {
                     '.modal .btn-close', '.modal button.close', 'button.close',
                     '[class*="modal"] [class*="close"]', '[class*="popup"] [class*="close"]'],
     },
+    "en-thunderscans.com": {
+        # MangaReader (WordPress) theme. title looks like "<name> Chapter 1 – Thunderscans EN".
+        # ts_reader fills #readerarea with the page <img>s via JS; the theme's own
+        # readerarea.svg placeholder is excluded. ts_reader mode "full": all page <img>s are in the DOM
+        # at once, so eager stops the scroll as soon as they are collected (otherwise it scrolls the
+        # whole ~280k px page for nothing).
+        "title_strip": [r"\s*[-|–—]\s*Thunderscans.*$"],
+        "selector": '#readerarea img:not([src$=".svg"])',
+        "eager": True,
+    },
     "coffeemanga.net": {
         "selector": "img.wp-manga-chapter-img",   # standard Madara theme reader
         "eager": True,
@@ -328,6 +340,8 @@ SITE_INFO = {
                    "example": "https://www.mangago.me/read-manga/the_hunter_s_gonna_lay_low/uu/br_chapter-262519/pg-1/"},
     "bato1.co.uk": {"status": "working", "notes": "login popups are auto-closed",
                     "example": "https://bato1.co.uk/read/the-demon-maid-only-wants-to-be-bullied-by-the-villainess/chapter-1"},
+    "en-thunderscans.com": {"status": "working", "notes": "MangaReader theme; reader images are JS-injected into #readerarea",
+                            "example": "https://en-thunderscans.com/i-died-999999-times-infinite-level-up-with-invulnerability-skills-chapter-1/"},
     "coffeemanga.net": {"status": "working", "notes": "standard Madara reader",
                         "example": "https://coffeemanga.net/manga/nazbt5hgqf9mtrv/chapter-1/"},
 }
@@ -671,6 +685,69 @@ def build_title(cleaned: str, cfg: dict, url: str = "") -> str:
     return normalize_title(cleaned, url)
 
 
+# ---- long-strip detection from the page images themselves ---------------------------------------
+# A series' site type / genres can't tell a vertical-scroll webtoon from paged manga (many Japanese
+# series are published as full-colour strips). The page shapes can: strip pages are very tall
+# (height/width ~5-15), manga pages are ~1.4. The median is used so a notice page at the start or a
+# credits page at the end can't tip the result. Only the image headers are read (no Pillow needed).
+LONG_STRIP_RATIO = 3.0
+_IMG_EXT = (".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif")
+
+
+def image_size(d: bytes) -> tuple[int, int] | None:
+    """(width, height) from the header bytes of a PNG / JPEG / WebP / GIF, else None."""
+    try:
+        if d[:8] == b"\x89PNG\r\n\x1a\n":
+            return struct.unpack(">II", d[16:24])
+        if d[:4] == b"GIF8":
+            return struct.unpack("<HH", d[6:10])
+        if d[:4] == b"RIFF" and d[8:12] == b"WEBP":
+            kind = d[12:16]
+            if kind == b"VP8 ":
+                return struct.unpack("<HH", d[26:30])[0] & 0x3FFF, struct.unpack("<HH", d[26:30])[1] & 0x3FFF
+            if kind == b"VP8L":
+                bits = struct.unpack("<I", d[21:25])[0]
+                return (bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1
+            if kind == b"VP8X":
+                return int.from_bytes(d[24:27], "little") + 1, int.from_bytes(d[27:30], "little") + 1
+        if d[:2] == b"\xff\xd8":
+            i = 2
+            while i + 9 < len(d):
+                if d[i] != 0xFF:
+                    i += 1
+                    continue
+                m = d[i + 1]
+                if m == 0xFF:
+                    i += 1
+                    continue
+                if m in (0xD8, 0x01) or 0xD0 <= m <= 0xD7:
+                    i += 2
+                    continue
+                if 0xC0 <= m <= 0xCF and m not in (0xC4, 0xC8, 0xCC):
+                    h, w = struct.unpack(">HH", d[i + 5:i + 9])
+                    return w, h
+                i += 2 + struct.unpack(">H", d[i + 2:i + 4])[0]
+    except struct.error:
+        pass
+    return None
+
+
+def cbz_page_shape(cbz_path: str | Path) -> tuple[bool, float, int]:
+    """(is_long_strip, median height/width, pages measured) for the images in a .cbz."""
+    ratios = []
+    with zipfile.ZipFile(cbz_path) as zf:
+        for name in zf.namelist():
+            if name.lower().endswith(_IMG_EXT):
+                with zf.open(name) as f:
+                    size = image_size(f.read(262144))
+                if size and size[0] > 0 and size[1] > 0:
+                    ratios.append(size[1] / size[0])
+    if not ratios:
+        return False, 0.0, 0
+    med = statistics.median(ratios)
+    return med >= LONG_STRIP_RATIO, med, len(ratios)
+
+
 # ---- ComicInfo.xml (series info inside each .cbz; Komga / Kavita read it) ------------------------
 # The "Manga" field is also the reading direction. ComicInfo's schema only knows Unknown / No / Yes /
 # YesAndRightToLeft, so a long-strip series (webtoon) can't be flagged "webtoon" with a standard
@@ -706,7 +783,8 @@ def load_series_info(path: str | Path) -> dict:
     return data.get("merged", data) if isinstance(data, dict) else {}
 
 
-def comicinfo_xml(info: dict, number: str | None = None, series: str = "") -> bytes:
+def comicinfo_xml(info: dict, number: str | None = None, series: str = "",
+                  long_strip: bool = False) -> bytes:
     """ComicInfo.xml bytes for one chapter. `info` keys: name, genres (list), description,
     authors (list), artists (list), year. Empty values are left out."""
     def clean(t) -> str:
@@ -729,7 +807,7 @@ def comicinfo_xml(info: dict, number: str | None = None, series: str = "") -> by
         ("Penciller", ", ".join(clean(a) for a in info.get("artists") or [] if clean(a))),
         ("Year", year if re.fullmatch(r"\d{4}", year) else ""),
         ("LanguageISO", LANGUAGE_ISO),
-        ("Manga", WEBTOON_MANGA if is_long_strip(genres) else MANGA_RTL),
+        ("Manga", WEBTOON_MANGA if (long_strip or is_long_strip(genres)) else MANGA_RTL),
     ]
     for tag, value in fields:
         if value:
@@ -738,7 +816,8 @@ def comicinfo_xml(info: dict, number: str | None = None, series: str = "") -> by
     return b'<?xml version="1.0" encoding="utf-8"?>\n' + ET.tostring(root, encoding="utf-8") + b"\n"
 
 
-def add_comicinfo(cbz_path: str | Path, info: dict, number: str | None = None) -> bool:
+def add_comicinfo(cbz_path: str | Path, info: dict, number: str | None = None,
+                  long_strip: bool = False) -> bool:
     """Put a ComicInfo.xml into an existing .cbz (replacing an old one). The chapter number comes
     from `number`, else from the file name ('... - Chapter 01.cbz'). False if there is no info."""
     cbz_path = Path(cbz_path)
@@ -746,7 +825,7 @@ def add_comicinfo(cbz_path: str | Path, info: dict, number: str | None = None) -
         return False
     m = re.search(r"Chapter\s+(\d+(?:\.\d+)?)\s*$", cbz_path.stem, re.I)
     series = cbz_path.stem[:m.start()].rstrip(SEPARATORS) if m else cbz_path.stem
-    xml = comicinfo_xml(info, number or (m[1] if m else ""), series)
+    xml = comicinfo_xml(info, number or (m[1] if m else ""), series, long_strip)
     with zipfile.ZipFile(cbz_path) as zf:
         had_old = "ComicInfo.xml" in zf.namelist()
     if not had_old:
@@ -1177,9 +1256,17 @@ def main() -> None:
         try:
             cbz = download_chapter(url, args.out, headed=args.headed, debug=args.debug,
                                    profile=args.profile)
+            strip = False
+            try:
+                strip, med, n_pages = cbz_page_shape(cbz)
+                if n_pages:     # mangacli.sh reads this line to set the Komga reading direction
+                    print(f"format: {'long-strip' if strip else 'paged'} "
+                          f"(median height/width {med:.1f} over {n_pages} pages)")
+            except Exception as e:
+                print(f"format check failed: {e}", file=sys.stderr)
             if info:
                 try:
-                    if add_comicinfo(cbz, info, args.number if len(urls) == 1 else None):
+                    if add_comicinfo(cbz, info, args.number if len(urls) == 1 else None, strip):
                         print(f"ComicInfo.xml added to {Path(cbz).name}")
                 except Exception as e:      # the chapter itself is fine; only the info is missing
                     print(f"ComicInfo.xml not added: {e}", file=sys.stderr)

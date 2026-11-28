@@ -350,6 +350,7 @@ fi
 # (script running on another machine), they stay in DL_DIR and the Komga step is skipped.
 DEST_DIR=""
 KOMGA_DIRECTION=""
+SEEN_STRIP=0; SEEN_PAGED=0     # set from the "format:" line manga_dl.py prints per chapter
 if [[ -d $KOMGA_DIR ]]; then
   if [[ ! -f komga_sync.py ]]; then
     echo "${YEL}komga_sync.py not found next to mangacli.sh: files stay in $DL_DIR.${RST}"
@@ -448,6 +449,11 @@ finish_job() {
       echo "could not move '$cbz' to '$dest'" >> "$LOGTMP/$i.log"; ST[i]=failed
     fi
   fi
+  # page shapes beat genres: a tall-page chapter means long strip, whatever the site calls it
+  case "$(sed -n 's/^format: \([a-z-]*\).*/\1/p' "$LOGTMP/$i.log" | tail -n 1)" in
+    long-strip) SEEN_STRIP=1 ;;
+    paged)      SEEN_PAGED=1 ;;
+  esac
   { printf '\n=== Chapter %s  %s  [%s]\n' "${DL_NUM[i]}" "${DL_URL[i]}" "${ST[i]}"
     cat "$LOGTMP/$i.log"; } >> "$LOG"
   PID[i]=""
@@ -478,6 +484,13 @@ if [[ -n $DEST_DIR && -n $KOMGA_PERMS_URL ]] && (( MOVED > 0 )); then
   echo
   "$PYTHON" komga_sync.py perms --url "$KOMGA_PERMS_URL" </dev/null \
     || echo "${YEL}Permissions step failed: new files may not be readable by Komga yet.${RST}"
+fi
+
+# reading direction from what was actually downloaded (overrides the genre-based guess)
+if (( SEEN_STRIP )); then
+  KOMGA_DIRECTION=WEBTOON
+elif (( SEEN_PAGED )) && [[ -z $KOMGA_DIRECTION ]]; then
+  KOMGA_DIRECTION=RIGHT_TO_LEFT
 fi
 
 # ---- 5b. tell Komga ----------------------------------------------------------
