@@ -198,8 +198,20 @@ fi
 
 # ---- 3. pick a source --------------------------------------------------------
 SRC_PICK=0
+open_url() {  # open a link in the default browser; returns 1 if there is no way to do it here
+  local u=$1
+  [[ -n $u ]] || return 1
+  if   command -v xdg-open >/dev/null 2>&1; then nohup xdg-open "$u" >/dev/null 2>&1 &
+  elif command -v open     >/dev/null 2>&1; then open "$u" >/dev/null 2>&1 &
+  elif command -v wslview  >/dev/null 2>&1; then wslview "$u" >/dev/null 2>&1 &
+  elif command -v cmd.exe  >/dev/null 2>&1; then cmd.exe /c start "" "$u" >/dev/null 2>&1 &
+  else return 1
+  fi
+  disown 2>/dev/null || true
+  return 0
+}
 pick_source() {
-  local cur=0 n=${#SRC_DOM[@]} i line
+  local cur=0 n=${#SRC_DOM[@]} i line note=""
   printf '\e[?25l'
   LINES_SHOWN=0
   while :; do
@@ -213,10 +225,15 @@ pick_source() {
       if (( i == cur )); then emit " ${REV}> ${line} ${RST}"; else emit "   ${line}"; fi
     done
     emit ""
-    emit "${DIM}up/down move · enter select · 1-$n jump · q quit${RST}"
+    emit "${DIM}link: $(fit "${SRC_URL[cur]:-(no link)}" $((COLS - 8)))${RST}"
+    emit "${YEL}${note}${RST}"
+    emit "${DIM}up/down move · enter select · 1-$n jump · o open link in browser · q quit${RST}"
     frame_flush
     read_key
+    note=""
     case $KEY in
+      o|O) if open_url "${SRC_URL[cur]}"; then note="opened ${SRC_DOM[cur]} in your browser"
+           else note="can't open a browser from here - copy the link above"; fi ;;
       $'\e[A'|$'\eOA'|k) (( cur > 0 )) && cur=$((cur - 1)) ;;
       $'\e[B'|$'\eOB'|j) (( cur < n - 1 )) && cur=$((cur + 1)) ;;
       [1-9]) (( KEY <= n )) && { cur=$((KEY - 1)); break; } ;;
