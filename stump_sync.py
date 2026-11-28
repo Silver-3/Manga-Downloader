@@ -196,7 +196,7 @@ def main() -> None:
     p.set_defaults(fn=cmd_perms)
     p = sub.add_parser("notify")
     p.add_argument("--title", required=True)
-    p.add_argument("--new", nargs="+", required=True, help="labels, e.g. Ch.058 Ch.059 or Vol.01")
+    p.add_argument("--new", nargs="+", required=True, help="labels, e.g. 'Chapter 058' 'Chapter 059' or 'Volume 01'")
     p.add_argument("--webhook", default="")
     p.add_argument("--name", default="Mangarr")
     p.add_argument("--no-cover", action="store_true")

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 r"""
-manga_dl.py - download manga chapters as .cbz files named "{title} - Chapter {NN}.cbz"
+manga_dl.py - download manga chapters as .cbz files named "Chapter 000.0.cbz" (volumes: "Volume 00.0.cbz")
 
 QUICK START
     pip install playwright
@@ -16,8 +16,7 @@ USAGE
 OPTIONS
     -o, --out DIR      where the .cbz files go (default: current directory)
     --series-info F    series info JSON from manga_metadata.py --json: every .cbz gets a ComicInfo.xml
-                       (series, chapter number, summary, genres, reading direction). Long-strip
-                       series get WEBTOON_MANGA instead of YesAndRightToLeft (see the constants)
+                       (series, chapter number, summary, genres). No reading direction is written
     --number N         chapter number for that ComicInfo.xml (default: read from the file name)
     -l, --list FILE    read URLs from a text file as well as the command line
     --debug            print progress and write debug/debug_<domain>.txt / .png / .html
@@ -30,8 +29,11 @@ OPTIONS
                            python manga_dl.py URL --profile cf_profile
 
 OUTPUT
-    "{series title} - Chapter {NN}.cbz", chapter number zero-padded to CHAPTER_DIGITS
-    (1 -> 01, 21 -> 21, 131 -> 131, 12.5 -> 12.5). Pages inside are 001.ext, 002.ext, ...
+    "Chapter 000.0.cbz": chapter number zero-padded to CHAPTER_DIGITS, decimal part only when there
+    is one (1 -> Chapter 001, 131 -> Chapter 131, 12.5 -> Chapter 012.5). Volumes are
+    "Volume 00.0.cbz", padded to VOLUME_DIGITS (3 -> Volume 03, 2.5 -> Volume 02.5). A page with
+    neither (a oneshot) keeps its title as the file name. The series name is not in the file name:
+    use a separate -o folder per series (mangacli.sh does). Pages inside are 001.ext, 002.ext, ...
     in reading order. The tool exits non-zero if any URL failed and lists them at the end.
 
 SUPPORTED SITES
@@ -109,6 +111,7 @@ SCROLL_PAUSE = 0.1      # seconds to let things settle after each tick
 SETTLE_PASSES = 4       # stop after this many bottom-of-page checks with nothing new
 MAX_SECONDS = 300       # hard cap on the scroll phase
 CHAPTER_DIGITS = 3      # zero-pad chapter number to this many digits (1 -> 001)
+VOLUME_DIGITS = 2       # zero-pad volume number to this many digits (3 -> 03)
 CF_WAIT_HEADLESS = 30   # seconds to wait for a Cloudflare check to clear on its own
 CF_WAIT_HEADED = 180    # ...and when a window is open for you to click it
 UA = (
@@ -666,10 +669,35 @@ URL_CHAPTER_RE = re.compile(r"chapter[-_/](\d+(?:[-_.]\d+)?)", re.I)
 SEPARATORS = " -–—:|·•"
 
 
-def pad_chapter(num: str) -> str:
+def pad_number(num: str, digits: int) -> str:
     whole, _, frac = num.partition(".")
-    whole = whole.lstrip("0").rjust(CHAPTER_DIGITS, "0") if whole.strip("0") else "0" * CHAPTER_DIGITS
+    whole = whole.lstrip("0").rjust(digits, "0") if whole.strip("0") else "0" * digits
     return f"{whole}.{frac}" if frac else whole
+
+
+def pad_chapter(num: str) -> str:
+    return pad_number(num, CHAPTER_DIGITS)
+
+
+def pad_volume(num: str) -> str:
+    return pad_number(num, VOLUME_DIGITS)
+
+
+# A title ends in "Chapter N" / "Volume N"; the series name before it is not used in the file name.
+FILE_NUM_RE = re.compile(r"(?:^|\s-\s)(?P<kind>chapter|volume)\s+(?P<num>\d+(?:\.\d+)?)\s*$", re.I)
+VOLUME_RE = re.compile(
+    r"^(?P<name>.*)\b(?:volume|vol\.?)[\s\-–—:.#]*(?P<num>\d+(?:\.\d+)?)\s*$", re.I)
+
+
+def file_stem(title: str) -> str:
+    """'Series - Chapter 001' -> 'Chapter 001', 'Series - Volume 03' -> 'Volume 03', 12.5 -> 'Chapter 012.5'.
+    A title with neither (a oneshot) is kept as it is."""
+    m = FILE_NUM_RE.search(title)
+    if not m:
+        return title
+    if m["kind"].lower() == "volume":
+        return f"Volume {pad_volume(m['num'])}"
+    return f"Chapter {pad_chapter(m['num'])}"
 
 
 def normalize_title(cleaned: str, url: str = "") -> str:
@@ -682,6 +710,9 @@ def normalize_title(cleaned: str, url: str = "") -> str:
             rest = cleaned[m.end():].lstrip(SEPARATORS)
             name = re.split(r"\s+[-|–—]\s+", rest)[0].strip()
     else:
+        vm = VOLUME_RE.match(cleaned)        # "<name> Vol. 3": a volume, not a chapter
+        if vm and vm["name"].rstrip(SEPARATORS):
+            return sanitize(f"{vm['name'].rstrip(SEPARATORS)} - Volume {pad_volume(vm['num'])}")
         um = URL_CHAPTER_RE.search(url)      # fallback: chapter number from the URL
         if not um:
             return cleaned
@@ -769,16 +800,6 @@ def cbz_page_shape(cbz_path: str | Path) -> tuple[bool, float, int]:
 
 
 # ---- ComicInfo.xml (series info inside each .cbz; Komga / Kavita read it) ------------------------
-# The "Manga" field is also the reading direction. ComicInfo's schema only knows Unknown / No / Yes /
-# YesAndRightToLeft, so a long-strip series (webtoon) can't be flagged "webtoon" with a standard
-# value: it gets WEBTOON_MANGA instead. "No" is schema-valid (left to right; in Komga you then set
-# the series to WEBTOON once in its own settings). Change it to "YesAndWebtoon" to try that code:
-# a reader that doesn't know it may ignore the whole ComicInfo.xml, so test with one file first.
-# Both can be overridden from the shell without editing this file, e.g. to try Komga's reading of
-# a non-standard webtoon value on one series:   COMICINFO_WEBTOON=YesAndWebtoon ./mangacli.sh
-MANGA_RTL = os.environ.get("COMICINFO_MANGA", "YesAndRightToLeft")
-WEBTOON_MANGA = os.environ.get("COMICINFO_WEBTOON", "No")
-LONG_STRIP_GENRES = {"long strip", "webtoon"}      # genre names (lower case) meaning "vertical scroll"
 LANGUAGE_ISO = ""                                  # e.g. "en" to add <LanguageISO>; empty = leave out
 
 
@@ -793,10 +814,6 @@ def chapter_number_text(num: str | None) -> str:
     return f"{whole}.{frac}" if frac else whole
 
 
-def is_long_strip(genres: list[str]) -> bool:
-    return any(g.strip().lower() in LONG_STRIP_GENRES for g in genres)
-
-
 def load_series_info(path: str | Path) -> dict:
     """Series info written by manga_metadata.py --json (uses its "merged" entry) or a flat dict."""
     data = json.loads(Path(path).read_text(encoding="utf-8"))
@@ -804,7 +821,7 @@ def load_series_info(path: str | Path) -> dict:
 
 
 def comicinfo_xml(info: dict, number: str | None = None, series: str = "",
-                  long_strip: bool = False) -> bytes:
+                  long_strip: bool = False, volume: str = "") -> bytes:
     """ComicInfo.xml bytes for one chapter. `info` keys: name, genres (list), description,
     authors (list), artists (list), year. Empty values are left out."""
     def clean(t) -> str:
@@ -821,13 +838,13 @@ def comicinfo_xml(info: dict, number: str | None = None, series: str = "",
     fields = [
         ("Series", clean(info.get("name")) or clean(series)),
         ("Number", chapter_number_text(number)),
+        ("Volume", chapter_number_text(volume)),
         ("Summary", summary),
         ("Genre", ", ".join(genres)),
         ("Writer", ", ".join(clean(a) for a in info.get("authors") or [] if clean(a))),
         ("Penciller", ", ".join(clean(a) for a in info.get("artists") or [] if clean(a))),
         ("Year", year if re.fullmatch(r"\d{4}", year) else ""),
         ("LanguageISO", LANGUAGE_ISO),
-        ("Manga", WEBTOON_MANGA if (long_strip or is_long_strip(genres)) else MANGA_RTL),
     ]
     for tag, value in fields:
         if value:
@@ -839,13 +856,16 @@ def comicinfo_xml(info: dict, number: str | None = None, series: str = "",
 def add_comicinfo(cbz_path: str | Path, info: dict, number: str | None = None,
                   long_strip: bool = False) -> bool:
     """Put a ComicInfo.xml into an existing .cbz (replacing an old one). The chapter number comes
-    from `number`, else from the file name ('... - Chapter 01.cbz'). False if there is no info."""
+    from `number`, else from the file name ('Chapter 012.5.cbz'); 'Volume 03.cbz' sets <Volume>
+    instead. The series comes from info["name"]. False if there is no info."""
     cbz_path = Path(cbz_path)
     if not info or not (info.get("name") or info.get("description") or info.get("genres")):
         return False
-    m = re.search(r"Chapter\s+(\d+(?:\.\d+)?)\s*$", cbz_path.stem, re.I)
-    series = cbz_path.stem[:m.start()].rstrip(SEPARATORS) if m else cbz_path.stem
-    xml = comicinfo_xml(info, number or (m[1] if m else ""), series, long_strip)
+    m = FILE_NUM_RE.search(cbz_path.stem)
+    is_volume = bool(m) and m["kind"].lower() == "volume"
+    series = "" if m else cbz_path.stem        # the file name has no series name any more
+    xml = comicinfo_xml(info, number or ("" if (is_volume or not m) else m["num"]), series, long_strip,
+                        volume=m["num"] if is_volume else "")
     with zipfile.ZipFile(cbz_path) as zf:
         had_old = "ComicInfo.xml" in zf.namelist()
     if not had_old:
@@ -932,7 +952,7 @@ def download_mangadex(url: str, out_dir: str | Path = ".", debug: bool = False, 
     files = ch["data"]                      # full quality; "dataSaver" would be smaller
     width = max(3, len(str(len(files))))
 
-    cbz_path = out_dir / f"{title}.cbz"
+    cbz_path = out_dir / f"{file_stem(title)}.cbz"
     with zipfile.ZipFile(cbz_path, "w", zipfile.ZIP_STORED) as zf:
         for i, name in enumerate(files, 1):
             data = _http_get(f"{base}/data/{ch['hash']}/{name}")
@@ -1212,7 +1232,7 @@ def download_chapter(url: str, out_dir: str | Path = ".", headed: bool = False,
             "(Cloudflare challenge? different reader layout?)."
         )
 
-    cbz_path = out_dir / f"{title}.cbz"
+    cbz_path = out_dir / f"{file_stem(title)}.cbz"
     width = max(3, len(str(len(ordered))))
     with zipfile.ZipFile(cbz_path, "w", zipfile.ZIP_STORED) as zf:
         for i, (ext, data) in enumerate(ordered, 1):
@@ -1235,7 +1255,7 @@ def main() -> None:
                     help="print progress; write debug/debug_<domain>.txt/.png/.html per site")
     ap.add_argument("--series-info", metavar="FILE",
                     help="series info JSON from manga_metadata.py --json: a ComicInfo.xml built from it "
-                         "(series, summary, genres, reading direction) is added to every .cbz")
+                         "(series, summary, genres) is added to every .cbz")
     ap.add_argument("--number", metavar="N",
                     help="chapter number for ComicInfo.xml (default: read from the file name)")
     ap.add_argument("--sites", action="store_true", help="list supported sites and exit")
@@ -1282,7 +1302,7 @@ def main() -> None:
                 strip, med, n_pages = cbz_page_shape(cbz)
                 if site_config(url).get("long_strip"):     # site is always a vertical strip
                     strip = True
-                if n_pages:     # mangacli.sh reads this line to set the Komga reading direction
+                if n_pages:     # mangacli.sh reads this line
                     print(f"format: {'long-strip' if strip else 'paged'} "
                           f"(median height/width {med:.1f} over {n_pages} pages)")
             except Exception as e:

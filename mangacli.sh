@@ -19,15 +19,15 @@
 #   META_ARGS    extra flags for manga_metadata.py  e.g. META_ARGS="--min-score 0.6"
 #   RETRIES      how many times failed chapters are retried, one at a time   (default: 2, 0 = off)
 #   RETRY_WAIT   seconds to wait before each retry round                     (default: 30)
-#   STUMP_DIR    Stump library folder the series folders go into   (default: /mnt/storage/Books)
+#   STUMP_DIR    Stump library folder the series folders go into   (default: /mnt/storage/Books/Manga)
 #
-# ComicInfo.xml (series name, summary, genres, reading direction) comes from manga_metadata.py:
+# ComicInfo.xml (series name, summary, genres) comes from manga_metadata.py:
 # the source site you picked first, then MangaDex. Needs manga_metadata.py next to this file.
 #
-# Stump: when STUMP_DIR exists, each chapter is moved to  STUMP_DIR/<series>/Ch.NNN.cbz . Stump scans the
+# Stump: when STUMP_DIR exists, each chapter is moved to  STUMP_DIR/<series>/Chapter NNN.cbz . Stump scans the
 # library folder itself, so it is not told anything. Needs stump_sync.py next to this file. Settings can live
 # in stump.env next to this file (chmod 600 it), one per line:
-#     STUMP_DIR=/mnt/storage/Books
+#     STUMP_DIR=/mnt/storage/Books/Manga
 # Permissions: if STUMP_PERMS_URL is set (stump.env), the stump-perms service on the library host is pinged
 # after the files are moved, so Stump can read them, e.g.
 #     STUMP_PERMS_URL='http://192.168.0.229:8765/fix'
@@ -80,7 +80,7 @@ for _v in DIR PERMS_URL PERMS_TOKEN; do
   _old="KOMGA_$_v"; _new="STUMP_$_v"
   [[ -z ${!_new:-} && -n ${!_old:-} ]] && printf -v "$_new" '%s' "${!_old}"
 done
-STUMP_DIR="${STUMP_DIR:-/mnt/storage/Books}"
+STUMP_DIR="${STUMP_DIR:-/mnt/storage/Books/Manga}"
 STUMP_PERMS_URL="${STUMP_PERMS_URL:-}"
 export STUMP_PERMS_TOKEN="${STUMP_PERMS_TOKEN:-}"
 
@@ -150,7 +150,7 @@ read_key() {
 }
 
 MOVED=0
-pad_num3() {  # 1 -> 001, 143.5 -> 143.5, 7.5 -> 007.5 (Stump file names: Ch.001.cbz)
+pad_num3() {  # 1 -> 001, 143.5 -> 143.5, 7.5 -> 007.5 (file names: Chapter 001.cbz)
   local w=${1%%.*} f=""
   [[ $1 == *.* ]] && f=".${1#*.}"
   [[ $w =~ ^[0-9]+$ ]] && printf '%03d%s' "$((10#$w))" "$f" || printf '%s' "$1"
@@ -370,10 +370,13 @@ if [[ $COMICINFO != 0 ]]; then
 fi
 
 # ---- 4c. Stump destination ---------------------------------------------------
-# Chapters are moved to STUMP_DIR/<series>/Ch.NNN.cbz as they finish. If STUMP_DIR isn't there
+# Chapters are moved to STUMP_DIR/<series>/Chapter NNN.cbz as they finish. If STUMP_DIR isn't there
 # (script running on another machine), they stay in DL_DIR and the Stump step is skipped.
 DEST_DIR=""
 SEEN_STRIP=0; SEEN_PAGED=0     # set from the "format:" line manga_dl.py prints per chapter
+# STUMP_DIR itself (.../Books/Manga) is created when its parent exists; if the parent is missing too
+# (drive not mounted / another machine) the Stump step is skipped.
+[[ -d $STUMP_DIR ]] || { [[ -d "$(dirname "$STUMP_DIR")" ]] && mkdir -p "$STUMP_DIR"; }
 if [[ -d $STUMP_DIR ]]; then
   if [[ ! -f stump_sync.py ]]; then
     echo "${YEL}stump_sync.py not found next to mangacli.sh: files stay in $DL_DIR.${RST}"
@@ -462,9 +465,9 @@ finish_job() {
   local i=$1 cbz dest
   if wait "${PID[i]}"; then ST[i]=done; else ST[i]=failed; fi
   if [[ ${ST[i]} == done && -n $DEST_DIR ]]; then
-    # manga_dl.py prints "N pages -> path/to/file.cbz"; move that file to Ch.NNN.cbz in the series folder
+    # manga_dl.py prints "N pages -> path/to/Chapter 001.cbz"; move that file, keeping its name, into the series folder
     cbz="$(sed -n 's/^[0-9]* pages -> //p' "$LOGTMP/$i.log" | tail -n 1)"
-    dest="$DEST_DIR/Ch.$(pad_num3 "${DL_NUM[i]}").cbz"
+    dest="$DEST_DIR/$(basename -- "$cbz")"
     if [[ -f $cbz ]] && mv -f -- "$cbz" "$dest"; then
       echo "moved to $dest" >> "$LOGTMP/$i.log"; MOVED=$((MOVED + 1))
     else
@@ -533,7 +536,7 @@ fi
 if [[ -n $DEST_DIR && -n ${DISCORD_WEBHOOK:-} ]] && (( MOVED > 0 )); then
   NEW_LABELS=()
   for ((i = 0; i < N; i++)); do
-    [[ ${ST[i]} == done ]] && NEW_LABELS+=("Ch.$(pad_num3 "${DL_NUM[i]}")")
+    [[ ${ST[i]} == done ]] && NEW_LABELS+=("Chapter $(pad_num3 "${DL_NUM[i]}")")
   done
   if (( ${#NEW_LABELS[@]} )); then
     "$PYTHON" stump_sync.py notify --title "${FOLDER:-$SERIES_TITLE}" --new "${NEW_LABELS[@]}" </dev/null \
