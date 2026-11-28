@@ -268,6 +268,24 @@ SITES = {
         "selector": "img.wp-manga-chapter-img",   # standard Madara theme reader
         "eager": True,
     },
+    "webtoons.com": {
+        "long_strip": True,   # slices are cut ~800x1100, so the page-shape check would say "paged"
+        # Confirmed by a real run (107/107 pages). Vertical strip: every slice is an
+        # <img class="_images"> in #_imageList that starts as a bg_transparency.png placeholder and
+        # gets its real src (from data-url) when scrolled near, so placeholders are excluded.
+        # The image host (pstatic.net) wants the webtoons.com referer; the downloader sends it.
+        # Title: <title> is "<series> ... | WEBTOON"; the series name comes from the header link and
+        # the number from ?episode_no= in the URL (episode titles are free text, not "Chapter N").
+        "title_js": "() => { const a = document.querySelector('.subj_info a.subj, a.subj');"
+                    " const t = a ? (a.getAttribute('title') || a.textContent || '').trim() : '';"
+                    " return t || document.title.split('|')[0]; }",
+        "title_strip": [r"\s*\|\s*WEBTOON.*$"],
+        "url_chapter": r"episode_no=(\d+)",
+        "selector": '#_imageList img._images:not([src*="bg_transparency"])',
+        "expected_js": "() => document.querySelectorAll('#_imageList img._images').length || null",
+        "eager": True,
+        "dismiss": ["#onetrust-accept-btn-handler"],     # cookie banner
+    },
 }
 DEFAULT_SITE: dict = {}
 COMMON_STRIP = [r"^\s*Read\s+"]       # applied to every site's title first
@@ -344,6 +362,8 @@ SITE_INFO = {
                             "example": "https://en-thunderscans.com/i-died-999999-times-infinite-level-up-with-invulnerability-skills-chapter-1/"},
     "coffeemanga.net": {"status": "working", "notes": "standard Madara reader",
                         "example": "https://coffeemanga.net/manga/nazbt5hgqf9mtrv/chapter-1/"},
+    "webtoons.com": {"status": "working", "notes": "vertical strip (always Long Strip); chapter number from ?episode_no=",
+                     "example": "https://www.webtoons.com/en/action/the-player-purge-when-the-world-becomes-a-game/episode-1/viewer?title_no=11672&episode_no=1"},
 }
 
 
@@ -957,6 +977,7 @@ def wait_for_cloudflare(page, headed: bool) -> None:
 # ---- main download ----------------------------------------------------------
 def download_chapter(url: str, out_dir: str | Path = ".", headed: bool = False,
                      debug: bool = False, profile: str | Path | None = None) -> Path:
+    url = url.strip().strip("'\"")          # tolerate quotes that slipped through the shell
     cfg = site_config(url)
     if cfg.get("handler"):                 # API-based site: no browser needed
         return HANDLERS[cfg["handler"]](url, out_dir, debug=debug)
@@ -1259,6 +1280,8 @@ def main() -> None:
             strip = False
             try:
                 strip, med, n_pages = cbz_page_shape(cbz)
+                if site_config(url).get("long_strip"):     # site is always a vertical strip
+                    strip = True
                 if n_pages:     # mangacli.sh reads this line to set the Komga reading direction
                     print(f"format: {'long-strip' if strip else 'paged'} "
                           f"(median height/width {med:.1f} over {n_pages} pages)")

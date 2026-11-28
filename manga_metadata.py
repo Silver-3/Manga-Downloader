@@ -285,6 +285,16 @@ META: dict[str, dict] = {
     # mobile copy of fanfox.net, never looked up (see also manga_search.py)
     "m.fanfox.net": {"status": "guess", "mirror_of": "fanfox.net"},
     "atsu.moe": {"status": "working", "no_expand": True, "page_json": "mangaPage"},
+    # series page = /list?title_no=N. Genre is one <h2 class="genre">, the title an <h1 class="subj">
+    # with a <br> in it (innerText keeps the space). Everything on Webtoons is a vertical strip, so
+    # the URL regex makes the type "webtoon" (-> Long Strip). Name, description and author confirmed
+    # from a debug file; genre selector not re-run.
+    "webtoons.com": {
+        "status": "working", "no_expand": True,
+        "title_selector": "h1.subj",
+        "genre_selector": "h2.genre",
+        "type_url_regex": r"(webtoon)s\.com",
+    },
 }
 DEFAULT_META: dict = {"status": "guess"}
 
@@ -578,7 +588,7 @@ JS_META = r"""
 
   // title
   let t = '';
-  if (cfg.title_selector) { t = clean((all(cfg.title_selector)[0] || {}).textContent); if (t) out.how.title = 'title_selector'; }
+  if (cfg.title_selector) { t = clean(((all(cfg.title_selector)[0] || {}).innerText) || ((all(cfg.title_selector)[0] || {}).textContent)); if (t) out.how.title = 'title_selector'; }
   if (!t && item && item.name) { t = clean(item.name); out.how.title = 'json-ld'; }
   if (!t) { const h = [...document.querySelectorAll('h1')].find(h => !inChrome(h) && clean(h.textContent)); if (h) { t = clean(h.textContent); out.how.title = 'h1'; } }
   if (!t) { t = meta('og:title'); if (t) out.how.title = 'og:title'; }

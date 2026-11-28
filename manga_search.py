@@ -148,6 +148,14 @@ SEARCH: dict[str, dict] = {
                                   "chapter_url": "/read/{id}/{cid}"}},
     "bato1.co.uk": {"status": "working", "search": ["/filter?keyword={q}"]},
     "coffeemanga.net": {"status": "working", "search": ["/search?q={q}"]},   # not Madara any more
+    # The generic "/search?..." paths have no /en/ and redirect to the homepage, whose "Newly Released"
+    # carousel can match by luck. Real search: /en/search?keyword=. Episode rows are li._episodeItem
+    # ("Episode 6" in the text); the list is paged 10 per page with numbered links (.paginate a.pg_page).
+    # Not confirmed against a real results page yet.
+    "webtoons.com": {"status": "working", "search": ["/en/search?keyword={q}"],
+                     "chapter_selector": "li._episodeItem a.detail_list_link",
+                     "num_selector": ".paginate a.pg_page",
+                     "number_from": "text"},
     # comix.to: the chapter list comes from a paged JSON API (20 rows/page); the in-page pager
     # + "verify you're human" popup (wafcap) is only the fallback if the API refuses us.
     # One row per scanlation group, so a chapter can appear several times (first one is kept).

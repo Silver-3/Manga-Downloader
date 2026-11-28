@@ -221,6 +221,17 @@
       "notes": "Cloudflare; uses cf_profile by default (first time: add --headed to solve the check). Paged reader: pages flipped with ArrowRight"
     },
     {
+      "domain": "webtoons.com",
+      "mode": "browser",
+      "status": {
+        "download": "working",
+        "search": "working",
+        "metadata": "working"
+      },
+      "example": "https://www.webtoons.com/en/action/the-player-purge-when-the-world-becomes-a-game/episode-1/viewer?title_no=11672&episode_no=1",
+      "notes": "vertical strip (always Long Strip); chapter number from ?episode_no="
+    },
+    {
       "domain": "weebcentral.com",
       "mode": "browser",
       "status": {

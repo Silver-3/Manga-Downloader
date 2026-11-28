@@ -2,7 +2,7 @@
 
 A manga downloader made using python and indexes 20+ sites
 
-# Supported sites (20)
+# Supported sites (21)
 - asurascans.com
 - atsu.moe
 - bato1.co.uk
@@ -21,5 +21,6 @@ A manga downloader made using python and indexes 20+ sites
 - mangaplus.shueisha.co.jp
 - mgeko.cc
 - toonkotsu.com
+- webtoons.com
 - weebcentral.com
 - zazamanga.com
