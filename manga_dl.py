@@ -401,7 +401,7 @@ SITE_INFO = {
                      "example": "https://www.webtoons.com/en/action/the-player-purge-when-the-world-becomes-a-game/episode-1/viewer?title_no=11672&episode_no=1"},
     # ---- new sites (GUESS)
     "manganato.gg": {"status": "working", "notes": "Cloudflare; runs in the system Chrome (profile ~/cf_chrome, shared with search/metadata); first time add --headed", "example": "https://www.manganato.gg/manga/lore-olympus/chapter-280-1"},
-    "nelomanga.net": {"status": "guess", "notes": "same engine as manganato.gg; chapter links go to vegetamanga.com; runs in the system Chrome (~/cf_chrome)",
+    "nelomanga.net": {"status": "working", "notes": "same engine as manganato.gg; chapter links go to vegetamanga.com; runs in the system Chrome (~/cf_chrome)",
                       "example": "https://www.nelomanga.net/manga/lore-olympus/chapter-280-1"},
     "vegetamanga.com": {"status": "working", "notes": "same engine as manganato.gg; runs in the system Chrome (profile ~/cf_chrome, shared with search/metadata); first time add --headed",
                         "example": "https://www.vegetamanga.com/manga/infinite-decryption-the-strongest-level-0/chapter-69"},

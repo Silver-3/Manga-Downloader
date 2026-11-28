@@ -303,9 +303,9 @@
       "domain": "nelomanga.net",
       "mode": "browser",
       "status": {
-        "download": "guess",
+        "download": "working",
         "search": "guess",
-        "metadata": "configured"
+        "metadata": "working"
       },
       "score": 0.0,
       "example": "https://www.nelomanga.net/manga/lore-olympus/chapter-280-1",

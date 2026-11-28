@@ -23,7 +23,7 @@ A manga downloader made using python and indexes 25+ sites
 - mangapill.com (in progress)
 - mangaplus.shueisha.co.jp
 - mgeko.cc
-- nelomanga.net (in progress)
+- nelomanga.net
 - toonkotsu.com
 - vegetamanga.com
 - webtoons.com

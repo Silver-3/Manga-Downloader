@@ -316,7 +316,7 @@ META: dict[str, dict] = {
     # ---- new sites (GUESS)
     # manganato.gg / nelomanga.net / vegetamanga.com share one engine (see _NATO above). manganato.gg is confirmed.
     "manganato.gg": {"status": "working", **_NATO},
-    "nelomanga.net": {"status": "configured", **_NATO},
+    "nelomanga.net": {"status": "working", **_NATO},
     "vegetamanga.com": {"status": "working", **_NATO},
     "mangapill.com": {"status": "guess"},
     "drakecomic.net": {"status": "working"},
