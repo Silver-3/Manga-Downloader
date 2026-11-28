@@ -1,28 +1,40 @@
 #!/usr/bin/env bash
-# mangacli.sh - search a manga, pick a source, pick chapters, download to ./downloads
+# mangacli.sh - search a manga on 5 sites, pick up to 3 to download from, pick the metadata site,
+#               pick chapters, download to ./downloads (and into the Stump library)
 #
 #   ./mangacli.sh
 #
-# Flow: ask for a name -> manga_search.py finds up to 3 sources (most chapters first)
-#       -> pick a source -> tick chapters (all are ticked to start) -> manga_dl.py
-#       downloads them one by one into ./downloads with a live progress list.
+# Flow: ask for a name -> manga_search.py finds up to 5 sources (most chapters first)
+#       -> tick up to 3 sources to download from -> pick the site the series info (ComicInfo.xml) comes from
+#       -> tick chapters (all are ticked to start) -> manga_dl.py downloads them with a live progress list.
+#
+# Downloading: every chosen site gets its own pool of JOBS parallel downloads (default 3), so 3 sites = 9 at once.
+# The chapters sit on one shared board (the union of what the chosen sites have, so 105 if one site stops at 103
+# and another reaches 105). Whenever a site has a free worker it claims the next unclaimed chapter it can get,
+# so faster sites take more. Chapters only one site has are taken by that site first. A chapter that fails goes
+# straight back on the board for a different site; once every site that has it has failed, it waits for the
+# slower one-at-a-time retry rounds. Sites that need a shared browser profile (Cloudflare) run one chapter at a time.
 #
 # Keep this file next to manga_dl.py, manga_search.py and supported_sites.json.
 #
 # Optional environment variables:
 #   PYTHON       python to use                      (default: python3)
 #   DL_DIR       download folder                    (default: ./downloads)
+#   FIND_SITES   sources to look for in the search  (default: 5)
+#   MAX_SITES    most sites you can download from   (default: 3)
 #   SEARCH_ARGS  extra flags for manga_search.py    e.g. SEARCH_ARGS="--stop-after 0"
 #   DL_ARGS      extra flags for manga_dl.py        e.g. DL_ARGS="--profile cf_profile"
-#   JOBS         chapters downloaded in parallel    (default: 3)
+#                (--profile means ONE shared browser profile, so everything then runs one at a time)
+#   JOBS         chapters downloaded in parallel PER SITE   (default: 3)
 #   COMICINFO    0 = don't add ComicInfo.xml to the .cbz files   (default: 1)
 #   META_ARGS    extra flags for manga_metadata.py  e.g. META_ARGS="--min-score 0.6"
 #   RETRIES      how many times failed chapters are retried, one at a time   (default: 2, 0 = off)
 #   RETRY_WAIT   seconds to wait before each retry round                     (default: 30)
 #   STUMP_DIR    Stump library folder the series folders go into   (default: /mnt/storage/Books/Manga)
 #
-# ComicInfo.xml (series name, summary, genres) comes from manga_metadata.py:
-# the source site you picked first, then MangaDex. Needs manga_metadata.py next to this file.
+# ComicInfo.xml (series name, summary, genres) comes from manga_metadata.py: the site you pick on the
+# "series info" screen (any of the 5 found, or MangaDex by name); if it gives nothing, MangaDex is tried.
+# Needs manga_metadata.py next to this file.
 #
 # Stump: when STUMP_DIR exists, each chapter is moved to  STUMP_DIR/<series>/Chapter NNN.cbz . Stump scans the
 # library folder itself, so it is not told anything. Needs stump_sync.py next to this file. Settings can live
@@ -66,7 +78,9 @@ if [[ -z ${PYTHON:-} ]]; then
 fi
 DL_DIR="${DL_DIR:-./downloads}"
 SEARCH_ARGS="${SEARCH_ARGS:-}"
-JOBS="${JOBS:-3}"
+JOBS="${JOBS:-3}"                # parallel chapters PER SITE
+FIND_SITES="${FIND_SITES:-5}"    # sources the search looks for
+MAX_SITES="${MAX_SITES:-3}"      # most sites you can download from
 DL_ARGS="${DL_ARGS:-}"
 COMICINFO="${COMICINFO:-1}"
 META_ARGS="${META_ARGS:-}"
@@ -171,9 +185,9 @@ QUERY="${QUERY#"${QUERY%%[![:space:]]*}"}"; QUERY="${QUERY%"${QUERY##*[![:space:
 # ---- 2. search ---------------------------------------------------------------
 JSON="$(mktemp "${TMPDIR:-/tmp}/mangacli.XXXXXX.json")"
 echo
-echo "${DIM}Searching supported sites (stops after 3 sources have it)...${RST}"
+echo "${DIM}Searching supported sites (stops after $FIND_SITES sources have it)...${RST}"
 # shellcheck disable=SC2086
-"$PYTHON" manga_search.py "$QUERY" --stop-after 3 $SEARCH_ARGS --json "$JSON" >/dev/null </dev/null
+"$PYTHON" manga_search.py "$QUERY" --stop-after "$FIND_SITES" $SEARCH_ARGS --json "$JSON" >/dev/null </dev/null
 if [[ ! -s $JSON ]]; then
   echo "${RED}Search failed or found nothing.${RST} Run:  $PYTHON manga_search.py \"$QUERY\"  to see why." >&2
   exit 1
@@ -182,7 +196,7 @@ fi
 SRC_CNT=(); SRC_DOM=(); SRC_URL=(); SRC_TITLE=()
 while IFS=$'\t' read -r cnt dom url title; do
   SRC_CNT+=("$cnt"); SRC_DOM+=("$dom"); SRC_URL+=("$url"); SRC_TITLE+=("$title")
-done < <("$PYTHON" - "$JSON" <<'PY'
+done < <("$PYTHON" - "$JSON" "$FIND_SITES" <<'PY'
 import json, sys
 rows = []
 for r in json.load(open(sys.argv[1], encoding="utf-8")):
@@ -193,7 +207,7 @@ for r in json.load(open(sys.argv[1], encoding="utf-8")):
         rows.append((s["chapter_count"], r["domain"], s.get("url", "").replace("\t", ""),
                      s["title"].replace("\t", " ")))
 rows.sort(key=lambda x: -x[0])
-for c, d, u, t in rows[:3]:
+for c, d, u, t in rows[:int(sys.argv[2])]:
     print(f"{c}\t{d}\t{u}\t{t}")
 PY
 )
@@ -202,9 +216,9 @@ if (( ${#SRC_DOM[@]} == 0 )); then
   echo "${RED}No source with readable chapters for \"$QUERY\".${RST}" >&2
   exit 1
 fi
+[[ $MAX_SITES =~ ^[1-9][0-9]*$ ]] || MAX_SITES=3
 
-# ---- 3. pick a source --------------------------------------------------------
-SRC_PICK=0
+# ---- 3. pick the sites to download from (up to MAX_SITES) --------------------
 open_url() {  # open a link in the default browser; returns 1 if there is no way to do it here
   local u=$1
   [[ -n $u ]] || return 1
@@ -217,24 +231,29 @@ open_url() {  # open a link in the default browser; returns 1 if there is no way
   disown 2>/dev/null || true
   return 0
 }
-pick_source() {
-  local cur=0 n=${#SRC_DOM[@]} i line note=""
+SRC_SEL=()
+pick_sources() {
+  local cur=0 n=${#SRC_DOM[@]} i line mark note="" cnt
+  for ((i = 0; i < n; i++)); do SRC_SEL[i]=$(( i < MAX_SITES ? 1 : 0 )); done   # best ones ticked to start
   printf '\e[?25l\e[?7l'
   LINES_SHOWN=0
   while :; do
+    cnt=0; for ((i = 0; i < n; i++)); do (( SRC_SEL[i] )) && cnt=$((cnt + 1)); done
     frame_start
     emit ""
     emit "${BOLD}Sources for \"$QUERY\"${RST} ${DIM}(most chapters first)${RST}"
+    emit "${CYN}$cnt of max $MAX_SITES sites ticked to download from${RST}"
     emit ""
     for ((i = 0; i < n; i++)); do
-      line=$(printf '%d) %-24s %5s chapters   %s' "$((i + 1))" "${SRC_DOM[i]}" "${SRC_CNT[i]}" \
-             "$(fit "${SRC_TITLE[i]}" $((COLS - 52)))")
-      if (( i == cur )); then emit " ${REV}> ${line} ${RST}"; else emit "   ${line}"; fi
+      (( SRC_SEL[i] )) && mark="${GRN}[x]${RST}" || mark="[ ]"
+      line=$(printf '%-24s %5s chapters   %s' "${SRC_DOM[i]}" "${SRC_CNT[i]}" \
+             "$(fit "${SRC_TITLE[i]}" $((COLS - 50)))")
+      if (( i == cur )); then emit " ${REV}>${RST} $mark ${REV}${line}${RST}"; else emit "   $mark $line"; fi
     done
     emit ""
     emit "${DIM}link: $(fit "${SRC_URL[cur]:-(no link)}" $((COLS - 8)))${RST}"
     emit "${YEL}${note}${RST}"
-    emit "${DIM}up/down move · enter select · 1-$n jump · o open link in browser · q quit${RST}"
+    emit "${DIM}up/down move · space tick/untick · enter continue · 1-$n jump · o open link · q quit${RST}"
     frame_flush
     read_key
     note=""
@@ -243,44 +262,126 @@ pick_source() {
            else note="can't open a browser from here - copy the link above"; fi ;;
       $'\e[A'|$'\eOA'|k) (( cur > 0 )) && cur=$((cur - 1)) ;;
       $'\e[B'|$'\eOB'|j) (( cur < n - 1 )) && cur=$((cur + 1)) ;;
+      [1-9]) (( KEY <= n )) && cur=$((KEY - 1)) ;;
+      ' ') if (( SRC_SEL[cur] )); then SRC_SEL[cur]=0
+           elif (( cnt >= MAX_SITES )); then note="Max $MAX_SITES sites - untick one first."
+           else SRC_SEL[cur]=1; fi ;;
+      '') if (( cnt > 0 )); then break; else note="Tick at least one site."; fi ;;
+      q|$'\e') frame_erase; printf '\e[?25h\e[?7h'; exit 0 ;;
+    esac
+  done
+  frame_erase
+  printf '\e[?25h\e[?7h'
+}
+pick_sources
+
+PICK_IDX=(); PICK_DOM=()
+for ((i = 0; i < ${#SRC_DOM[@]}; i++)); do
+  if (( SRC_SEL[i] )); then PICK_IDX+=("$i"); PICK_DOM+=("${SRC_DOM[i]}"); fi
+done
+
+# ---- 3b. pick the site the series info (ComicInfo.xml) comes from -------------
+# Choices: any of the found sources, MangaDex by name (when it wasn't found), or none.
+META_KIND="none"      # src | mangadex | none
+META_IDX=-1           # index into SRC_* when META_KIND=src
+META_DOM=""
+pick_meta_site() {
+  local cur=0 i n line tag note="" cnt
+  local -a lab=() kind=() idx=()
+  for ((i = 0; i < ${#SRC_DOM[@]}; i++)); do
+    tag=""; (( SRC_SEL[i] )) && tag=" (downloading)"
+    lab+=("${SRC_DOM[i]}${tag}"); kind+=(src); idx+=("$i")
+  done
+  if [[ " ${SRC_DOM[*]} " != *" mangadex.org "* ]]; then
+    lab+=("mangadex.org (search by name)"); kind+=(mangadex); idx+=(-1)
+  fi
+  lab+=("none - no ComicInfo.xml"); kind+=(none); idx+=(-1)
+  n=${#lab[@]}
+  cur=${PICK_IDX[0]}                       # default: the best site you ticked
+  printf '\e[?25l\e[?7l'
+  LINES_SHOWN=0
+  while :; do
+    frame_start
+    emit ""
+    emit "${BOLD}Where should the series info come from?${RST} ${DIM}(genres, summary, series name for ComicInfo.xml)${RST}"
+    emit ""
+    for ((i = 0; i < n; i++)); do
+      line=$(printf '%d) %s' "$((i + 1))" "${lab[i]}")
+      if [[ ${kind[i]} == src ]]; then
+        line+="   $(fit "${SRC_TITLE[idx[i]]}" $((COLS - 50)))"
+      fi
+      if (( i == cur )); then emit " ${REV}> ${line} ${RST}"; else emit "   ${line}"; fi
+    done
+    emit ""
+    emit "${YEL}${note}${RST}"
+    emit "${DIM}up/down move · enter select · 1-$n jump · o open link · q quit${RST}"
+    frame_flush
+    read_key
+    note=""
+    case $KEY in
+      o|O) if [[ ${kind[cur]} == src ]] && open_url "${SRC_URL[idx[cur]]}"; then note="opened in your browser"
+           else note="no link to open here"; fi ;;
+      $'\e[A'|$'\eOA'|k) (( cur > 0 )) && cur=$((cur - 1)) ;;
+      $'\e[B'|$'\eOB'|j) (( cur < n - 1 )) && cur=$((cur + 1)) ;;
       [1-9]) (( KEY <= n )) && { cur=$((KEY - 1)); break; } ;;
       '') break ;;
       q|$'\e') frame_erase; printf '\e[?25h\e[?7h'; exit 0 ;;
     esac
   done
-  SRC_PICK=$cur
+  META_KIND=${kind[cur]}; META_IDX=${idx[cur]}
   frame_erase
   printf '\e[?25h\e[?7h'
 }
-pick_source
+if [[ $COMICINFO != 0 && -f manga_metadata.py ]]; then
+  pick_meta_site
+  case $META_KIND in
+    src)      META_DOM="${SRC_DOM[META_IDX]}" ;;
+    mangadex) META_DOM="mangadex.org" ;;
+  esac
+fi
 
-SERIES_TITLE="${SRC_TITLE[SRC_PICK]}"
-SOURCE="${SRC_DOM[SRC_PICK]}"
+# series title: from the series-info site if it is one of the found sources, else the best site you ticked
+if [[ $META_KIND == src ]]; then SERIES_TITLE="${SRC_TITLE[META_IDX]}"
+else SERIES_TITLE="${SRC_TITLE[PICK_IDX[0]]}"; fi
+SITES_LABEL="$(IFS=,; echo "${PICK_DOM[*]}")"
 
-# chapters of the chosen source, ascending
-CH_NUM=(); CH_URL=()
-while IFS=$'\t' read -r num url; do
-  CH_NUM+=("$num"); CH_URL+=("$url")
-done < <("$PYTHON" - "$JSON" "$SOURCE" <<'PY'
+# chapters of the chosen sites: one row per chapter number, ascending, with every ticked site that has it
+CH_NUM=(); CH_DOMS=(); CH_SHORT=(); declare -A CH_URL=()
+while IFS=$'\t' read -r num rest; do
+  i=${#CH_NUM[@]}
+  CH_NUM+=("$num")
+  IFS=$'\t' read -ra _p <<< "$rest"
+  doms=""; short=""
+  for ((j = 0; j + 1 < ${#_p[@]}; j += 2)); do
+    CH_URL["$i|${_p[j]}"]="${_p[j+1]}"
+    doms+="${_p[j]} "; short+="${_p[j]%%.*} "
+  done
+  CH_DOMS+=("${doms% }"); CH_SHORT+=("${short% }")
+done < <("$PYTHON" - "$JSON" "${PICK_DOM[@]}" <<'PY'
 import json, sys
-def key(c):
+def key(n):
     try:
-        return float(c["number"])
+        return float(n)
     except ValueError:
         return 1e9
-for r in json.load(open(sys.argv[1], encoding="utf-8")):
-    if r["domain"] == sys.argv[2] and r.get("series"):
-        seen = set()
-        for c in sorted(r["series"][0]["chapters"], key=key):
-            if c["number"] in seen:
-                continue
-            seen.add(c["number"])
-            print(f'{c["number"]}\t{c["url"]}')
-        break
+by = {r["domain"]: r for r in json.load(open(sys.argv[1], encoding="utf-8"))}
+rows = {}
+for d in sys.argv[2:]:                      # ticked sites, best first
+    r = by.get(d)
+    if not r or not r.get("series"):
+        continue
+    seen = set()
+    for c in sorted(r["series"][0]["chapters"], key=lambda c: key(c["number"])):
+        if c["number"] in seen:
+            continue
+        seen.add(c["number"])
+        rows.setdefault(c["number"], {})[d] = c["url"].replace("\t", "")
+for num in sorted(rows, key=key):
+    print(num + "".join(f"\t{d}\t{u}" for d, u in rows[num].items()))
 PY
 )
 TOTAL=${#CH_NUM[@]}
-(( TOTAL > 0 )) || { echo "${RED}No chapters found on $SOURCE.${RST}" >&2; exit 1; }
+(( TOTAL > 0 )) || { echo "${RED}No chapters found on the chosen sites.${RST}" >&2; exit 1; }
 
 # ---- 4. pick chapters --------------------------------------------------------
 SEL=()
@@ -296,13 +397,13 @@ pick_chapters() {
     (( cur >= top + view )) && top=$((cur - view + 1))
     cnt=0; for ((i = 0; i < TOTAL; i++)); do (( SEL[i] )) && cnt=$((cnt + 1)); done
     emit ""
-    emit "${BOLD}$(fit "$SERIES_TITLE" $((COLS - 20)))${RST} ${DIM}on $SOURCE${RST}"
-    emit "${CYN}$cnt of $TOTAL chapters selected${RST}"
+    emit "${BOLD}$(fit "$SERIES_TITLE" $((COLS - 20)))${RST}"
+    emit "${CYN}$cnt of $TOTAL chapters selected${RST} ${DIM}from $(fit "$SITES_LABEL" $((COLS - 40)))${RST}"
     emit ""
     for ((i = top; i < top + view; i++)); do
       (( SEL[i] )) && mark="${GRN}[x]${RST}" || mark="[ ]"
-      if (( i == cur )); then emit " ${REV}>${RST} $mark ${REV}Chapter $(pad_num "${CH_NUM[i]}")${RST}"
-      else emit "   $mark Chapter $(pad_num "${CH_NUM[i]}")"; fi
+      if (( i == cur )); then emit " ${REV}>${RST} $mark ${REV}Chapter $(pad_num "${CH_NUM[i]}")${RST}  ${DIM}$(fit "${CH_SHORT[i]}" $((COLS - 24)))${RST}"
+      else emit "   $mark Chapter $(pad_num "${CH_NUM[i]}")  ${DIM}$(fit "${CH_SHORT[i]}" $((COLS - 24)))${RST}"; fi
     done
     emit "${DIM}  showing $((top + 1))-$((top + view)) of $TOTAL${RST}"
     emit "${DIM}up/down move · space tick/untick · a all/none · enter download · q quit${RST}"
@@ -331,41 +432,40 @@ pick_chapters() {
 pick_chapters
 
 # ---- 4b. series info for ComicInfo.xml ---------------------------------------
-# The series page of the source you picked (the site the chapters come from) is read first.
-# Only if that gives nothing, MangaDex is asked by name as a fallback. If nothing is found the
-# chapters are still downloaded, just without ComicInfo.xml.
+# Read from the site you picked on the "series info" screen. If that gives nothing, MangaDex is asked by
+# name as a fallback. If nothing is found the chapters are still downloaded, just without ComicInfo.xml.
 META_FILE=""
-if [[ $COMICINFO != 0 ]]; then
-  if [[ ! -f manga_metadata.py ]]; then
-    echo "${DIM}manga_metadata.py not found next to mangacli.sh: no ComicInfo.xml will be added.${RST}"
+if [[ $COMICINFO != 0 && $META_KIND != none ]]; then
+  echo "${DIM}Fetching series info (genres, summary) from $META_DOM...${RST}"
+  METAJSON="$(mktemp "${TMPDIR:-/tmp}/mangacli.XXXXXX.json")"
+  META_SRC=""
+  read_meta_site() {
+    "$PYTHON" -c 'import json, sys; print(json.load(open(sys.argv[1])).get("merged", {}).get("site", ""))' \
+      "$METAJSON" 2>/dev/null
+  }
+  if [[ $META_KIND == src && -n ${SRC_URL[META_IDX]} ]]; then
+    # shellcheck disable=SC2086
+    "$PYTHON" manga_metadata.py "$QUERY" --url "${SRC_URL[META_IDX]}" \
+      $META_ARGS --json "$METAJSON" >/dev/null 2>&1 </dev/null
+    META_SRC="$(read_meta_site)"
+  elif [[ $META_KIND == mangadex ]]; then
+    # shellcheck disable=SC2086
+    "$PYTHON" manga_metadata.py "$QUERY" --sites mangadex --stop-after 1 \
+      $META_ARGS --json "$METAJSON" >/dev/null 2>&1 </dev/null
+    META_SRC="$(read_meta_site)"
+  fi
+  if [[ -z $META_SRC && $META_DOM != mangadex.org ]]; then
+    echo "${DIM}$META_DOM gave no series info, trying MangaDex...${RST}"
+    # shellcheck disable=SC2086
+    "$PYTHON" manga_metadata.py "$QUERY" --sites mangadex --stop-after 1 \
+      $META_ARGS --json "$METAJSON" >/dev/null 2>&1 </dev/null
+    META_SRC="$(read_meta_site)"
+  fi
+  if [[ -n $META_SRC ]]; then
+    META_FILE="$METAJSON"
+    echo "${DIM}Series info from $META_SRC; ComicInfo.xml will be added to each .cbz.${RST}"
   else
-    echo "${DIM}Fetching series info (genres, summary)...${RST}"
-    METAJSON="$(mktemp "${TMPDIR:-/tmp}/mangacli.XXXXXX.json")"
-    META_SRC=""
-    read_meta_site() {
-      "$PYTHON" -c 'import json, sys; print(json.load(open(sys.argv[1])).get("merged", {}).get("site", ""))' \
-        "$METAJSON" 2>/dev/null
-    }
-    if [[ -n ${SRC_URL[SRC_PICK]} ]]; then
-      # same site the chapters come from: read its series page directly
-      # shellcheck disable=SC2086
-      "$PYTHON" manga_metadata.py "$QUERY" --url "${SRC_URL[SRC_PICK]}" \
-        $META_ARGS --json "$METAJSON" >/dev/null 2>&1 </dev/null
-      META_SRC="$(read_meta_site)"
-    fi
-    if [[ -z $META_SRC && $SOURCE != mangadex.org ]]; then
-      echo "${DIM}$SOURCE gave no series info, trying MangaDex...${RST}"
-      # shellcheck disable=SC2086
-      "$PYTHON" manga_metadata.py "$QUERY" --sites mangadex --stop-after 1 \
-        $META_ARGS --json "$METAJSON" >/dev/null 2>&1 </dev/null
-      META_SRC="$(read_meta_site)"
-    fi
-    if [[ -n $META_SRC ]]; then
-      META_FILE="$METAJSON"
-      echo "${DIM}Series info from $META_SRC; ComicInfo.xml will be added to each .cbz.${RST}"
-    else
-      echo "${YEL}No series info found: the .cbz files get no ComicInfo.xml.${RST}"
-    fi
+    echo "${YEL}No series info found: the .cbz files get no ComicInfo.xml.${RST}"
   fi
 fi
 
@@ -393,13 +493,45 @@ else
   echo "${DIM}$STUMP_DIR not found: files stay in $DL_DIR, no Stump step.${RST}"
 fi
 
-DL_NUM=(); DL_URL=()
+# ---- 5. plan: shared chapter board, sites claim chapters as they get free ------
+# Each site gets JOBS parallel workers (1 if it needs a shared browser profile). Chapters are claimed
+# dynamically (see claim_for), not split up front.
+[[ $JOBS =~ ^[1-9][0-9]*$ ]] || JOBS=3
+declare -A SITE_JOBS=() SITE_PROF=() SITE_RUN=() SITE_DONE=() PROF_RUN=()
+ARGS_PROFILE=0; [[ $DL_ARGS == *--profile* ]] && ARGS_PROFILE=1
+for d in "${PICK_DOM[@]}"; do
+  prof=""
+  if (( ARGS_PROFILE )); then
+    prof="__args__"        # --profile in DL_ARGS: every job would share that one profile
+  else
+    prof="$("$PYTHON" -c "import sys; from manga_dl import SITES; print(SITES.get(sys.argv[1], {}).get('default_profile') or '')" \
+            "$d" 2>/dev/null </dev/null)"
+  fi
+  SITE_PROF[$d]=$prof
+  if [[ -n $prof ]]; then
+    SITE_JOBS[$d]=1
+    echo "${DIM}$d uses a shared browser profile, so its chapters download one at a time.${RST}"
+  else
+    SITE_JOBS[$d]=$JOBS
+  fi
+  SITE_RUN[$d]=0; SITE_DONE[$d]=0
+done
+
+# The shared "board": one entry per wanted chapter. Nothing is assigned up front: whenever a site has a free
+# worker it claims the next unclaimed chapter it can get (see claim_for), so faster sites naturally take more.
+DL_NUM=(); DL_DOM=(); DL_URL=(); DL_CH=(); DL_TRIED=(); DL_NDOM=()
 for ((i = 0; i < TOTAL; i++)); do
-  if (( SEL[i] )); then DL_NUM+=("${CH_NUM[i]}"); DL_URL+=("${CH_URL[i]}"); fi
+  (( SEL[i] )) || continue
+  _d=(${CH_DOMS[i]})
+  DL_NUM+=("${CH_NUM[i]}"); DL_DOM+=(""); DL_URL+=(""); DL_CH+=("$i"); DL_TRIED+=(""); DL_NDOM+=("${#_d[@]}")
 done
 N=${#DL_NUM[@]}
 
-# ---- 5. download with live progress -----------------------------------------
+NS=${#PICK_DOM[@]}
+MAXPAR=0; for d in "${PICK_DOM[@]}"; do MAXPAR=$((MAXPAR + SITE_JOBS[$d])); done
+echo "${DIM}Downloading $N chapter(s) from $NS site(s), up to $MAXPAR at once.${RST}"
+
+# ---- 5a. download with live progress -----------------------------------------
 mkdir -p "$DL_DIR"
 LOG="$DL_DIR/mangacli.log"
 : > "$LOG"
@@ -407,33 +539,37 @@ ST=(); for ((i = 0; i < N; i++)); do ST[i]=waiting; done
 SPIN=('|' '/' '-' '\'); FR=0; CUR=0
 
 render_progress() {
-  local i view start end done_n=0 fail_n=0 label first=""
+  local i d view start end done_n=0 fail_n=0 label first="" act
   for ((i = 0; i < N; i++)); do
     [[ ${ST[i]} == done ]] && done_n=$((done_n + 1))
     [[ ${ST[i]} == failed ]] && fail_n=$((fail_n + 1))
     [[ -z $first && ${ST[i]} != done && ${ST[i]} != failed ]] && first=$i
   done
   CUR=${first:-$((N - 1))}
-  view=$((ROWS - 8)); (( view < 3 )) && view=3; (( view > N )) && view=N
+  view=$((ROWS - 8 - NS)); (( view < 3 )) && view=3; (( view > N )) && view=N
   start=$((CUR - view / 3)); (( start < 0 )) && start=0
   (( start + view > N )) && start=$((N - view))
   end=$((start + view))
   frame_start
   emit ""
-  local suffix="  ($SOURCE -> $DL_DIR)" avail=$((COLS - 15))
+  local suffix="  ($SITES_LABEL -> $DL_DIR)" avail=$((COLS - 15))
   if (( avail - ${#suffix} >= 12 )); then
     emit "${BOLD}Series title: $(fit "$SERIES_TITLE" $((avail - ${#suffix})))${RST}${DIM}${suffix}${RST}"
   else
     emit "${BOLD}Series title: $(fit "$SERIES_TITLE" $avail)${RST}"
   fi
+  for d in "${PICK_DOM[@]}"; do
+    act=${SITE_RUN[$d]}
+    emit "${DIM}  $(printf '%-24s' "$d") ${SITE_DONE[$d]} done · ${RST}${YEL}${act} active${RST}"
+  done
   emit ""
   for ((i = start; i < end; i++)); do
     label="Chapter $(pad_num "${DL_NUM[i]}")"
     case ${ST[i]} in
-      done)        emit "  $label - ${GRN}Downloaded${RST}" ;;
-      downloading) emit "  $label - ${YEL}Downloading ${SPIN[FR % 4]}${RST}" ;;
-      failed)      emit "  $label - ${RED}Failed${RST}" ;;
-      *)           emit "  ${DIM}$label - Waiting${RST}" ;;
+      done)        emit "  $label - ${GRN}Downloaded${RST} ${DIM}${DL_DOM[i]%%.*}${RST}" ;;
+      downloading) emit "  $label - ${YEL}Downloading ${SPIN[FR % 4]}${RST} ${DIM}${DL_DOM[i]%%.*}${RST}" ;;
+      failed)      emit "  $label - ${RED}Failed${RST} ${DIM}${DL_DOM[i]%%.*}${RST}" ;;
+      *)           emit "  ${DIM}$label - Waiting ${DL_DOM[i]%%.*}${RST}" ;;
     esac
   done
   (( view < N )) && emit "${DIM}  showing $((start + 1))-$end of $N${RST}" || emit ""
@@ -441,34 +577,26 @@ render_progress() {
   frame_flush
 }
 
-# Parallel workers. Sites that use a shared browser profile (Cloudflare cookies) can't be
-# opened by two processes at once, so those run one at a time.
-[[ $JOBS =~ ^[1-9][0-9]*$ ]] || JOBS=3
-SERIAL=0
-[[ $DL_ARGS == *--profile* ]] && SERIAL=1
-if (( ! SERIAL )); then
-  "$PYTHON" -c "import sys; from manga_dl import SITES; sys.exit(0 if SITES.get(sys.argv[1], {}).get('default_profile') else 1)" \
-    "$SOURCE" 2>/dev/null && SERIAL=1
-fi
-if (( SERIAL && JOBS > 1 )); then
-  JOBS=1
-  echo "${DIM}$SOURCE uses a shared browser profile, so chapters download one at a time.${RST}"
-fi
-(( JOBS > N )) && JOBS=$N
-
 LOGTMP="$(mktemp -d "${TMPDIR:-/tmp}/mangacli.XXXXXX")"
 
 start_job() {
-  local i=$1 info=()
+  local i=$1 info=() d=${DL_DOM[$1]} p
   ST[i]=downloading
+  SITE_RUN[$d]=$(( ${SITE_RUN[$d]} + 1 ))
+  p=${SITE_PROF[$d]}
+  [[ -n $p ]] && PROF_RUN[$p]=$(( ${PROF_RUN[$p]:-0} + 1 ))
+  DL_TRIED[i]+=" $d"
   [[ -n $META_FILE ]] && info=(--series-info "$META_FILE" --number "${DL_NUM[i]}")
   # shellcheck disable=SC2086
   "$PYTHON" manga_dl.py "${DL_URL[i]}" -o "$DL_DIR" "${info[@]}" $DL_ARGS </dev/null >"$LOGTMP/$i.log" 2>&1 &
   PID[i]=$!
 }
 finish_job() {
-  local i=$1 cbz dest
+  local i=$1 cbz dest d=${DL_DOM[$1]} p
   if wait "${PID[i]}"; then ST[i]=done; else ST[i]=failed; fi
+  SITE_RUN[$d]=$(( ${SITE_RUN[$d]} - 1 ))
+  p=${SITE_PROF[$d]}
+  [[ -n $p ]] && PROF_RUN[$p]=$(( ${PROF_RUN[$p]:-1} - 1 ))
   if [[ ${ST[i]} == done && -n $DEST_DIR ]]; then
     # manga_dl.py prints "N pages -> path/to/Chapter 001.cbz"; move that file, keeping its name, into the series folder
     cbz="$(sed -n 's/^[0-9]* pages -> //p' "$LOGTMP/$i.log" | tail -n 1)"
@@ -479,38 +607,89 @@ finish_job() {
       echo "could not move '$cbz' to '$dest'" >> "$LOGTMP/$i.log"; ST[i]=failed
     fi
   fi
+  [[ ${ST[i]} == done ]] && SITE_DONE[$d]=$(( ${SITE_DONE[$d]} + 1 ))
   # page shapes beat genres: a tall-page chapter means long strip, whatever the site calls it
   case "$(sed -n 's/^format: \([a-z-]*\).*/\1/p' "$LOGTMP/$i.log" | tail -n 1)" in
     long-strip) SEEN_STRIP=1 ;;
     paged)      SEEN_PAGED=1 ;;
   esac
-  { printf '\n=== Chapter %s  %s  [%s]\n' "${DL_NUM[i]}" "${DL_URL[i]}" "${ST[i]}"
+  { printf '\n=== Chapter %s  %s  %s  [%s]\n' "${DL_NUM[i]}" "$d" "${DL_URL[i]}" "${ST[i]}"
     cat "$LOGTMP/$i.log"; } >> "$LOG"
   PID[i]=""
 }
 
+# claim_for SITE -> sets CLAIM to the next waiting chapter SITE can download (empty if none).
+# Pass 1 takes chapters only this site has (nobody else can do them); pass 2 takes any chapter in order.
+# A site never claims a chapter it already failed on.
+LOW=0; CLAIM=""
+claim_for() {
+  local d=$1 pass i
+  CLAIM=""
+  while (( LOW < N )) && [[ ${ST[LOW]} == done || ${ST[LOW]} == failed ]]; do LOW=$((LOW + 1)); done
+  for pass in 1 2; do
+    for ((i = LOW; i < N; i++)); do
+      [[ ${ST[i]} == waiting ]] || continue
+      (( pass == 1 && DL_NDOM[i] > 1 )) && continue
+      [[ " ${CH_DOMS[DL_CH[i]]} " == *" $d "* ]] || continue
+      [[ " ${DL_TRIED[i]} " == *" $d "* ]] && continue
+      CLAIM=$i; return
+    done
+  done
+}
+untried_site() {   # does any ticked site that has chapter $1 still not have tried it?
+  local i=$1 d
+  for d in ${CH_DOMS[DL_CH[i]]}; do
+    [[ " ${DL_TRIED[i]} " == *" $d "* ]] || return 0
+  done
+  return 1
+}
+
 printf '\e[?25l\e[?7l'
 LINES_SHOWN=0
-next=0; running=0; finished=0
+ACTIVE=(); finished=0
 while (( finished < N )); do
-  while (( running < JOBS && next < N )); do
-    start_job "$next"; next=$((next + 1)); running=$((running + 1))
+  # top up every site's own pool of workers: each free worker claims the next chapter it can get
+  for d in "${PICK_DOM[@]}"; do
+    while (( ${SITE_RUN[$d]} < ${SITE_JOBS[$d]} )); do
+      p=${SITE_PROF[$d]}
+      [[ -n $p && ${PROF_RUN[$p]:-0} -gt 0 ]] && break      # that browser profile is busy
+      claim_for "$d"
+      [[ -n $CLAIM ]] || break                               # nothing left this site can take
+      i=$CLAIM
+      DL_DOM[i]=$d; DL_URL[i]=${CH_URL["${DL_CH[i]}|$d"]}
+      start_job "$i"; ACTIVE+=("$i")
+    done
   done
-  for ((i = 0; i < N; i++)); do
-    if [[ -n ${PID[i]:-} ]] && ! kill -0 "${PID[i]}" 2>/dev/null; then
-      finish_job "$i"; running=$((running - 1)); finished=$((finished + 1))
+  # collect the ones that ended; a failed chapter goes back on the board for a site that hasn't tried it
+  STILL=()
+  for i in "${ACTIVE[@]}"; do
+    if kill -0 "${PID[i]}" 2>/dev/null; then STILL+=("$i")
+    else
+      finish_job "$i"
+      if [[ ${ST[i]} == failed ]] && untried_site "$i"; then ST[i]=waiting
+      else finished=$((finished + 1)); fi
     fi
   done
+  ACTIVE=("${STILL[@]}")
   render_progress
   FR=$((FR + 1))
   sleep 0.15
 done
 printf '\e[?25h\e[?7h'
 
-# ---- 5-retry. second chances for failed chapters -----------------------------
+# ---- 5b. second chances for failed chapters ----------------------------------
 # "No pages found" after a burst of quick downloads is usually the site throttling us. Wait, then retry
-# the failures one at a time. Successful retries are moved into the library like the rest, so the
+# the failures one at a time, each on a site that has not been tried for it yet (if more than one ticked
+# site has that chapter). Successful retries are moved into the library like the rest, so the
 # permissions / Stump / Discord steps below see them. RETRIES=0 turns this off.
+reassign() {
+  local i=$1 c=${DL_CH[$1]} d alt=""
+  for d in ${CH_DOMS[c]}; do
+    [[ " ${DL_TRIED[i]} " == *" $d "* ]] || { alt=$d; break; }
+  done
+  if [[ -z $alt ]]; then DL_TRIED[i]=""; alt=${DL_DOM[i]}; fi     # every site tried: start over where it was
+  DL_DOM[i]=$alt; DL_URL[i]=${CH_URL["$c|$alt"]}
+}
 for ((round = 1; round <= RETRIES; round++)); do
   RETRY_IDX=()
   for ((i = 0; i < N; i++)); do [[ ${ST[i]} == failed ]] && RETRY_IDX+=("$i"); done
@@ -519,7 +698,8 @@ for ((round = 1; round <= RETRIES; round++)); do
   echo "${YEL}${#RETRY_IDX[@]} chapter(s) failed. Retry $round/$RETRIES in ${RETRY_WAIT}s, one at a time...${RST}"
   sleep "$RETRY_WAIT"
   for i in "${RETRY_IDX[@]}"; do
-    printf '  Chapter %s ... ' "$(pad_num "${DL_NUM[i]}")"
+    reassign "$i"
+    printf '  Chapter %s (%s) ... ' "$(pad_num "${DL_NUM[i]}")" "${DL_DOM[i]}"
     start_job "$i"
     finish_job "$i"
     if [[ ${ST[i]} == done ]]; then echo "${GRN}ok${RST}"; else echo "${RED}failed${RST}"; fi
