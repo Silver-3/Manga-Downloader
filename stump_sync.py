@@ -9,6 +9,12 @@ SUBCOMMANDS
                                                made filename-safe; an existing folder that matches ignoring
                                                case and punctuation is reused)
 
+    template  STUMP_DIR TITLE [TITLE ...]      if the series already has a folder in the library (matched ignoring
+                                               case and punctuation against any of the titles), print the path of
+                                               its first chapter .cbz that has a ComicInfo.xml (exit 1, prints
+                                               nothing, when there is none). mangacli.sh clones that ComicInfo.xml
+                                               into every new chapter instead of fetching series info again
+
     perms     --url URL                        ping the permissions service on the library host (stump_perms_server.py);
                                                the token, if any, is read from STUMP_PERMS_TOKEN
 
@@ -31,6 +37,7 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -93,6 +100,27 @@ def cmd_folder(a) -> int:
         pass
     print(name)
     return 0
+
+
+def cmd_template(a) -> int:
+    keys = [k for k in dict.fromkeys(_fkey(t) for t in a.titles) if k]
+    try:
+        dirs = sorted(p for p in Path(a.dir).iterdir() if p.is_dir())
+    except OSError:
+        return 1
+    for k in keys:
+        for d in dirs:
+            if _fkey(d.name) != k:
+                continue
+            for cbz in sorted(d.glob("*.cbz")):            # Chapter 001.cbz sorts first (zero-padded)
+                try:
+                    with zipfile.ZipFile(cbz) as zf:
+                        if "ComicInfo.xml" in zf.namelist():
+                            print(cbz)
+                            return 0
+                except Exception:
+                    continue
+    return 1
 
 
 def cmd_perms(a) -> int:
@@ -190,6 +218,10 @@ def main() -> None:
     p.add_argument("title")
     p.add_argument("--info")
     p.set_defaults(fn=cmd_folder)
+    p = sub.add_parser("template")
+    p.add_argument("dir")
+    p.add_argument("titles", nargs="+")
+    p.set_defaults(fn=cmd_template)
     p = sub.add_parser("perms")
     p.add_argument("--url", required=True)
     p.add_argument("--timeout", type=int, default=120)

@@ -15,6 +15,10 @@
 # straight back on the board for a different site; once every site that has it has failed, it waits for the
 # slower one-at-a-time retry rounds. Sites that need a shared browser profile (Cloudflare) run one chapter at a time.
 #
+# The source list shows the newest chapter of the series (overall and per site) before you choose.
+# If the series already has a folder in the Stump library, its first chapter's ComicInfo.xml is cloned into each
+# new chapter (only <Number> and the "source: <site>" line change) and the series-info screen is skipped.
+#
 # Keep this file next to manga_dl.py, manga_search.py and supported_sites.json.
 #
 # Optional environment variables:
@@ -193,25 +197,44 @@ if [[ ! -s $JSON ]]; then
   exit 1
 fi
 
-SRC_CNT=(); SRC_DOM=(); SRC_URL=(); SRC_TITLE=(); SRC_SCORE=()
-while IFS=$'\t' read -r cnt dom score url title; do
-  SRC_CNT+=("$cnt"); SRC_DOM+=("$dom"); SRC_SCORE+=("$score"); SRC_URL+=("$url"); SRC_TITLE+=("$title")
+SRC_CNT=(); SRC_DOM=(); SRC_URL=(); SRC_TITLE=(); SRC_SCORE=(); SRC_LATEST=()
+while IFS=$'\t' read -r cnt dom score latest url title; do
+  SRC_CNT+=("$cnt"); SRC_DOM+=("$dom"); SRC_SCORE+=("$score"); SRC_LATEST+=("$latest")
+  SRC_URL+=("$url"); SRC_TITLE+=("$title")
 done < <("$PYTHON" - "$JSON" "$FIND_SITES" <<'PY'
 import json, sys
 from site_scores import site_score      # speed scores from test_sites.py (0 = not tested)
+
+def val(n):
+    try:
+        return float(n)
+    except (TypeError, ValueError):
+        return -1.0
+
 rows = []
 for r in json.load(open(sys.argv[1], encoding="utf-8")):
     if r.get("error") or not r.get("series"):
         continue
     s = r["series"][0]
     if s.get("chapter_count", 0) > 0:
-        rows.append((s["chapter_count"], r["domain"], s.get("url", "").replace("\t", ""),
+        chs = s.get("chapters") or []
+        latest = max(chs, key=lambda c: val(c["number"]))["number"] if chs else "-"   # newest chapter number
+        rows.append((s["chapter_count"], r["domain"], latest, s.get("url", "").replace("\t", ""),
                      s["title"].replace("\t", " ")))
 rows.sort(key=lambda x: (-site_score(x[1]), -x[0]))      # best score first, then most chapters
-for c, d, u, t in rows[:int(sys.argv[2])]:
-    print(f"{c}\t{d}\t{site_score(d):.2f}\t{u}\t{t}")
+for c, d, l, u, t in rows[:int(sys.argv[2])]:
+    print(f"{c}\t{d}\t{site_score(d):.2f}\t{l}\t{u}\t{t}")
 PY
 )
+
+# newest chapter across all the sources found (the first, i.e. fastest, site wins a tie)
+NEWEST=""; NEWEST_DOM=""
+for ((i = 0; i < ${#SRC_DOM[@]}; i++)); do
+  [[ ${SRC_LATEST[i]} == - ]] && continue
+  if [[ -z $NEWEST ]] || awk -v a="${SRC_LATEST[i]}" -v b="$NEWEST" 'BEGIN { exit !(a + 0 > b + 0) }'; then
+    NEWEST=${SRC_LATEST[i]}; NEWEST_DOM=${SRC_DOM[i]}
+  fi
+done
 
 if (( ${#SRC_DOM[@]} == 0 )); then
   echo "${RED}No source with readable chapters for \"$QUERY\".${RST}" >&2
@@ -243,13 +266,19 @@ pick_sources() {
     frame_start
     emit ""
     emit "${BOLD}Sources for \"$QUERY\"${RST} ${DIM}(best speed score first; run test_sites.py to update scores)${RST}"
+    if [[ -n $NEWEST ]]; then
+      emit "${BOLD}Newest chapter: $(pad_num "$NEWEST")${RST} ${DIM}(on $NEWEST_DOM)${RST}"
+    else
+      emit "${DIM}Newest chapter: unknown${RST}"
+    fi
     emit "${CYN}$cnt of max $MAX_SITES sites ticked to download from${RST}"
     emit ""
     for ((i = 0; i < n; i++)); do
       (( SRC_SEL[i] )) && mark="${GRN}[x]${RST}" || mark="[ ]"
-      line=$(printf '%-24s %6s score %5s chapters   %s' "${SRC_DOM[i]}" \
+      line=$(printf '%-24s %6s score %5s chapters  latest %-7s %s' "${SRC_DOM[i]}" \
              "$([[ ${SRC_SCORE[i]} == 0.00 ]] && echo - || echo "${SRC_SCORE[i]}")" "${SRC_CNT[i]}" \
-             "$(fit "${SRC_TITLE[i]}" $((COLS - 64)))")
+             "$([[ ${SRC_LATEST[i]} == - ]] && echo '?' || pad_num "${SRC_LATEST[i]}")" \
+             "$(fit "${SRC_TITLE[i]}" $((COLS - 82)))")
       if (( i == cur )); then emit " ${REV}>${RST} $mark ${REV}${line}${RST}"; else emit "   $mark $line"; fi
     done
     emit ""
@@ -334,7 +363,15 @@ pick_meta_site() {
   frame_erase
   printf '\e[?25h\e[?7h'
 }
-if [[ $COMICINFO != 0 && -f manga_metadata.py ]]; then
+# If the series is already in the Stump library, its first chapter's ComicInfo.xml is cloned into every new
+# chapter (only <Number> and "source: <site>" change), so there is nothing to ask or fetch.
+TEMPLATE=""
+if [[ $COMICINFO != 0 && -d $STUMP_DIR && -f stump_sync.py ]]; then
+  TEMPLATE="$("$PYTHON" stump_sync.py template "$STUMP_DIR" "${SRC_TITLE[PICK_IDX[0]]}" "$QUERY" 2>/dev/null </dev/null)"
+fi
+if [[ -n $TEMPLATE ]]; then
+  echo "${DIM}Series already in the library: ComicInfo.xml will be cloned from $(basename -- "$TEMPLATE").${RST}"
+elif [[ $COMICINFO != 0 && -f manga_metadata.py ]]; then
   pick_meta_site
   case $META_KIND in
     src)      META_DOM="${SRC_DOM[META_IDX]}" ;;
@@ -482,6 +519,10 @@ SEEN_STRIP=0; SEEN_PAGED=0     # set from the "format:" line manga_dl.py prints 
 if [[ -d $STUMP_DIR ]]; then
   if [[ ! -f stump_sync.py ]]; then
     echo "${YEL}stump_sync.py not found next to mangacli.sh: files stay in $DL_DIR.${RST}"
+  elif [[ -n $TEMPLATE ]]; then
+    DEST_DIR="$(dirname -- "$TEMPLATE")"          # the existing series folder
+    FOLDER="$(basename -- "$DEST_DIR")"
+    echo "${DIM}Chapters will be saved to $DEST_DIR${RST}"
   else
     FOLDER="$("$PYTHON" stump_sync.py folder "$STUMP_DIR" "$SERIES_TITLE" ${META_FILE:+--info "$META_FILE"})"
     if [[ -n $FOLDER ]] && mkdir -p "$STUMP_DIR/$FOLDER"; then
@@ -588,7 +629,8 @@ start_job() {
   p=${SITE_PROF[$d]}
   [[ -n $p ]] && PROF_RUN[$p]=$(( ${PROF_RUN[$p]:-0} + 1 ))
   DL_TRIED[i]+=" $d"
-  [[ -n $META_FILE ]] && info=(--series-info "$META_FILE" --number "${DL_NUM[i]}")
+  if [[ -n $TEMPLATE ]]; then info=(--clone-from "$TEMPLATE" --number "${DL_NUM[i]}")
+  elif [[ -n $META_FILE ]]; then info=(--series-info "$META_FILE" --number "${DL_NUM[i]}"); fi
   # shellcheck disable=SC2086
   "$PYTHON" manga_dl.py "${DL_URL[i]}" -o "$DL_DIR" "${info[@]}" $DL_ARGS </dev/null >"$LOGTMP/$i.log" 2>&1 &
   PID[i]=$!

@@ -19,6 +19,8 @@ OPTIONS
     -o, --out DIR      where the .cbz files go (default: current directory)
     --series-info F    series info JSON from manga_metadata.py --json: every .cbz gets a ComicInfo.xml
                        (series, chapter number, summary, genres). No reading direction is written
+    --clone-from CBZ   copy the ComicInfo.xml of an existing chapter into each new .cbz, changing only
+                       <Number> and the "source: <site>" line (instead of --series-info)
     --number N         chapter number for that ComicInfo.xml (default: read from the file name)
     -l, --list FILE    read URLs from a text file as well as the command line
     --debug            print progress and write debug/debug_<domain>.txt / .png / .html
@@ -873,12 +875,18 @@ def add_comicinfo(cbz_path: str | Path, info: dict, number: str | None = None,
     series = "" if m else cbz_path.stem        # the file name has no series name any more
     xml = comicinfo_xml(info, number or ("" if (is_volume or not m) else m["num"]), series, long_strip,
                         volume=m["num"] if is_volume else "")
+    _put_comicinfo(cbz_path, xml)
+    return True
+
+
+def _put_comicinfo(cbz_path: Path, xml: bytes) -> None:
+    """Write xml as ComicInfo.xml inside the .cbz, replacing an old one."""
     with zipfile.ZipFile(cbz_path) as zf:
         had_old = "ComicInfo.xml" in zf.namelist()
     if not had_old:
         with zipfile.ZipFile(cbz_path, "a", zipfile.ZIP_STORED) as zf:
             zf.writestr("ComicInfo.xml", xml)
-        return True
+        return
     tmp = cbz_path.with_suffix(".cbz.tmp")
     with zipfile.ZipFile(cbz_path) as src, zipfile.ZipFile(tmp, "w", zipfile.ZIP_STORED) as dst:
         for item in src.infolist():
@@ -886,6 +894,56 @@ def add_comicinfo(cbz_path: str | Path, info: dict, number: str | None = None,
                 dst.writestr(item, src.read(item.filename))
         dst.writestr("ComicInfo.xml", xml)
     tmp.replace(cbz_path)
+
+
+def _set_tag(xml: str, tag: str, value: str, after: str = "Series") -> str:
+    """Set <tag>value</tag> in a ComicInfo.xml text (replace, insert, or remove when value is empty);
+    everything else in the file is left exactly as it was."""
+    from xml.sax.saxutils import escape
+    rx = re.compile(rf"[ \t]*<{tag}>.*?</{tag}>[ \t]*\n?|[ \t]*<{tag}\s*/>[ \t]*\n?", re.S)
+    new = f"  <{tag}>{escape(value)}</{tag}>\n" if value else ""
+    if rx.search(xml):
+        return rx.sub(lambda _m: new, xml, count=1)
+    if not new:
+        return xml
+    m = re.search(rf"</{after}>[ \t]*\n?", xml)
+    if m:
+        return xml[:m.end()] + (new if m.group(0).endswith("\n") else "\n" + new) + xml[m.end():]
+    i = xml.rfind("</ComicInfo>")
+    return xml[:i] + new + xml[i:] if i >= 0 else xml
+
+
+def clone_comicinfo(cbz_path: str | Path, template_cbz: str | Path, number: str | None = None,
+                    site: str = "") -> bool:
+    """Copy the ComicInfo.xml of an existing chapter (template_cbz) into cbz_path, changing only the
+    chapter <Number> (or <Volume> for a 'Volume NN.cbz') and the 'source: <site>' line at the end of
+    <Summary>. False if the template has no ComicInfo.xml."""
+    from xml.sax.saxutils import escape, unescape
+    cbz_path = Path(cbz_path)
+    with zipfile.ZipFile(template_cbz) as zf:
+        if "ComicInfo.xml" not in zf.namelist():
+            return False
+        xml = zf.read("ComicInfo.xml").decode("utf-8")
+    m = FILE_NUM_RE.search(cbz_path.stem)
+    is_volume = bool(m) and m["kind"].lower() == "volume"
+    num = chapter_number_text(number or (m["num"] if m else ""))
+    if is_volume:
+        xml = _set_tag(xml, "Number", "")
+        xml = _set_tag(xml, "Volume", num, after="Number")
+    elif num:
+        xml = _set_tag(xml, "Number", num)
+    if site:
+        sm = re.search(r"<Summary>(.*?)</Summary>", xml, re.S)
+        if sm:
+            text = unescape(sm.group(1))
+            if re.search(r"(?m)^source:[^\n]*$", text):
+                text = re.sub(r"(?m)^source:[^\n]*$", lambda _m: f"source: {site}", text)
+            else:
+                text = f"{text}\n\nsource: {site}" if text.strip() else f"source: {site}"
+            xml = xml[:sm.start(1)] + escape(text) + xml[sm.end(1):]
+        else:
+            xml = _set_tag(xml, "Summary", f"source: {site}", after="Number")
+    _put_comicinfo(cbz_path, xml.encode("utf-8"))
     return True
 
 
@@ -1263,6 +1321,10 @@ def main() -> None:
     ap.add_argument("--series-info", metavar="FILE",
                     help="series info JSON from manga_metadata.py --json: a ComicInfo.xml built from it "
                          "(series, summary, genres) is added to every .cbz")
+    ap.add_argument("--clone-from", metavar="CBZ",
+                    help="an existing chapter .cbz of the series: its ComicInfo.xml is copied into every "
+                         "downloaded .cbz, changing only <Number> (or <Volume>) and the 'source: <site>' "
+                         "line of the summary. Used instead of --series-info")
     ap.add_argument("--number", metavar="N",
                     help="chapter number for ComicInfo.xml (default: read from the file name)")
     ap.add_argument("--sites", action="store_true", help="list supported sites and exit")
@@ -1315,7 +1377,14 @@ def main() -> None:
                           f"(median height/width {med:.1f} over {n_pages} pages)")
             except Exception as e:
                 print(f"format check failed: {e}", file=sys.stderr)
-            if info:
+            if args.clone_from:
+                try:
+                    if clone_comicinfo(cbz, args.clone_from, args.number if len(urls) == 1 else None,
+                                       _host(url)):
+                        print(f"ComicInfo.xml cloned into {Path(cbz).name} (source: {_host(url)})")
+                except Exception as e:
+                    print(f"ComicInfo.xml not cloned: {e}", file=sys.stderr)
+            elif info:
                 try:
                     if add_comicinfo(cbz, info, args.number if len(urls) == 1 else None, strip):
                         print(f"ComicInfo.xml added to {Path(cbz).name}")
