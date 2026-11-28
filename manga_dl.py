@@ -260,7 +260,11 @@ SITES = {
     "drakecomic.net": {
         "title_strip": [r"(?i)\s*[-|–—]\s*Drake\s*(?:Scans|Comic).*$"],
         "url_chapter": r"/chapter/(\d+(?:\.\d+)?)",
-        # no selector yet: run --debug and look for the page images' class
+        # Configured from a debug file. Next.js reader: pages are <img alt="Page N"> inside
+        # [data-reader-stack] (one [data-page] wrapper each). Selecting the stack keeps out the
+        # comment-section avatars and cosmetic SVGs that the generic size filter let through.
+        "selector": "[data-reader-stack] img",
+        "expected_js": "() => document.querySelectorAll('[data-reader-stack] [data-page]').length || null",
     },
     # ---- configured from debug files
     "mangago.me": {
@@ -395,7 +399,7 @@ SITE_INFO = {
     "nelomanga.net": {"status": "guess", "notes": "same engine as manganato.gg; chapter links go to vegetamanga.com",
                       "example": "https://www.nelomanga.net/manga/lore-olympus/chapter-280-1"},
     "mangapill.com": {"status": "guess", "example": "https://mangapill.com/chapters/2-11200000/one-piece-chapter-1200"},
-    "drakecomic.net": {"status": "guess", "notes": "coin-locked chapters can't be downloaded",
+    "drakecomic.net": {"status": "working", "notes": "coin-locked chapters can't be downloaded",
                        "example": "https://drakecomic.net/series/comic/i-shall-seal-the-heavens/chapter/61"},
 }
 

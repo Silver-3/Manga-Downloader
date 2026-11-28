@@ -271,7 +271,7 @@ SEARCH: dict[str, dict] = {
     "mangapill.com": {"status": "guess", "search": ["/search?q={q}"],
                       "result_selector": 'a[href^="/manga/"]',
                       "chapter_selector": '#chapters a[href^="/chapters/"]'},
-    "drakecomic.net": {"status": "guess", "search": ["/series?search={q}"],
+    "drakecomic.net": {"status": "working", "search": ["/series?search={q}"],
                        "result_skip": r"/series/novel/",
                        "result_wait": 'a[href*="/series/"]',
                        "series_wait": 'a[href*="/chapter/"]',

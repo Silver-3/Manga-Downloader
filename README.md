@@ -7,7 +7,7 @@ A manga downloader made using python and indexes 20+ sites
 - atsu.moe
 - bato1.co.uk
 - coffeemanga.net
-- drakecomic.net (in progress)
+- drakecomic.net
 - en-thunderscans.com
 - comix.to
 - fanfox.net (mirror m.fanfox.net)
