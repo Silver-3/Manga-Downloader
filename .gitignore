@@ -4,4 +4,5 @@ cf_chrome/
 debug/
 downloads/
 venv/
+*.env
 *.txt

@@ -17,9 +17,25 @@
 #   JOBS         chapters downloaded in parallel    (default: 3)
 #   COMICINFO    0 = don't add ComicInfo.xml to the .cbz files   (default: 1)
 #   META_ARGS    extra flags for manga_metadata.py  e.g. META_ARGS="--min-score 0.6"
+#   KOMGA_DIR    Komga library folder the series folders go into   (default: /mnt/storage/Komga/Manga)
+#   KOMGA_URL    Komga address, e.g. http://192.168.0.231:25600    (unset = no Komga step)
+#   KOMGA_USER / KOMGA_PASS   Komga login (put them in komga.env next to this file, see below)
+#   KOMGA_LIBRARY  library id or name, only if it can't be worked out from KOMGA_DIR
 #
 # ComicInfo.xml (series name, summary, genres, reading direction) comes from manga_metadata.py:
-# MangaDex first, then the source you picked. Needs manga_metadata.py next to this file.
+# the source site you picked first, then MangaDex. Needs manga_metadata.py next to this file.
+#
+# Komga: when KOMGA_DIR exists, each chapter is moved to  KOMGA_DIR/<series>/Ch.NNN.cbz . If KOMGA_URL
+# is set too, Komga is then told to scan, and the series reading direction is set (long strip = WEBTOON,
+# everything else = RIGHT_TO_LEFT) and locked. Needs komga_sync.py next to this file. Settings can live
+# in komga.env next to this file (chmod 600 it), one per line, single-quoted:
+#     KOMGA_URL='http://192.168.0.231:25600'
+#     KOMGA_USER='user@example.com'
+#     KOMGA_PASS='the password'
+# Permissions: if KOMGA_PERMS_URL is set (komga.env), the komga-perms service on the library host is pinged
+# after the files are moved and before Komga scans, e.g.
+#     KOMGA_PERMS_URL='http://192.168.0.229:8765/fix'
+#     KOMGA_PERMS_TOKEN='token printed by install_komga_perms.sh'
 
 if (( BASH_VERSINFO[0] < 4 )); then
   echo "mangacli.sh needs bash 4 or newer." >&2
@@ -52,6 +68,14 @@ JOBS="${JOBS:-3}"
 DL_ARGS="${DL_ARGS:-}"
 COMICINFO="${COMICINFO:-1}"
 META_ARGS="${META_ARGS:-}"
+# shellcheck disable=SC1091
+[[ -f komga.env ]] && source komga.env
+KOMGA_DIR="${KOMGA_DIR:-/mnt/storage/Komga/Manga}"
+KOMGA_URL="${KOMGA_URL:-}"
+KOMGA_USER="${KOMGA_USER:-}"
+export KOMGA_PASS="${KOMGA_PASS:-}" KOMGA_LIBRARY="${KOMGA_LIBRARY:-}"
+KOMGA_PERMS_URL="${KOMGA_PERMS_URL:-}"
+export KOMGA_PERMS_TOKEN="${KOMGA_PERMS_TOKEN:-}"
 
 for f in manga_dl.py manga_search.py; do
   [[ -f $f ]] || { echo "Missing $f next to mangacli.sh" >&2; exit 1; }
@@ -118,10 +142,15 @@ read_key() {
   KEY=$k            # Enter arrives as the empty string
 }
 
-pad_num() {  # 1 -> 01, 12.5 -> 12.5, 131 -> 131 (same as manga_dl.py)
+MOVED=0
+pad_num3() {  # 1 -> 001, 143.5 -> 143.5, 7.5 -> 007.5 (Komga file names: Ch.001.cbz)
   local w=${1%%.*} f=""
   [[ $1 == *.* ]] && f=".${1#*.}"
-  [[ $w =~ ^[0-9]+$ ]] && printf '%02d%s' "$((10#$w))" "$f" || printf '%s' "$1"
+  [[ $w =~ ^[0-9]+$ ]] && printf '%03d%s' "$((10#$w))" "$f" || printf '%s' "$1"
+}
+
+pad_num() {  # 1 -> 001, 12.5 -> 012.5, 131 -> 131 (same as manga_dl.py, 3 digits like the Komga files)
+  pad_num3 "$1"
 }
 
 # ---- 1. ask for the name -----------------------------------------------------
@@ -316,6 +345,28 @@ if [[ $COMICINFO != 0 ]]; then
   fi
 fi
 
+# ---- 4c. Komga destination ---------------------------------------------------
+# Chapters are moved to KOMGA_DIR/<series>/Ch.NNN.cbz as they finish. If KOMGA_DIR isn't there
+# (script running on another machine), they stay in DL_DIR and the Komga step is skipped.
+DEST_DIR=""
+KOMGA_DIRECTION=""
+if [[ -d $KOMGA_DIR ]]; then
+  if [[ ! -f komga_sync.py ]]; then
+    echo "${YEL}komga_sync.py not found next to mangacli.sh: files stay in $DL_DIR.${RST}"
+  else
+    FOLDER="$("$PYTHON" komga_sync.py folder "$KOMGA_DIR" "$SERIES_TITLE" ${META_FILE:+--info "$META_FILE"})"
+    if [[ -n $FOLDER ]] && mkdir -p "$KOMGA_DIR/$FOLDER"; then
+      DEST_DIR="$KOMGA_DIR/$FOLDER"
+      [[ -n $META_FILE ]] && KOMGA_DIRECTION="$("$PYTHON" komga_sync.py direction --info "$META_FILE")"
+      echo "${DIM}Chapters will be saved to $DEST_DIR${RST}"
+    else
+      echo "${YEL}Couldn't create $KOMGA_DIR/$FOLDER: files stay in $DL_DIR.${RST}"
+    fi
+  fi
+else
+  echo "${DIM}$KOMGA_DIR not found: files stay in $DL_DIR, no Komga step.${RST}"
+fi
+
 DL_NUM=(); DL_URL=()
 for ((i = 0; i < TOTAL; i++)); do
   if (( SEL[i] )); then DL_NUM+=("${CH_NUM[i]}"); DL_URL+=("${CH_URL[i]}"); fi
@@ -385,8 +436,18 @@ start_job() {
   PID[i]=$!
 }
 finish_job() {
-  local i=$1
+  local i=$1 cbz dest
   if wait "${PID[i]}"; then ST[i]=done; else ST[i]=failed; fi
+  if [[ ${ST[i]} == done && -n $DEST_DIR ]]; then
+    # manga_dl.py prints "N pages -> path/to/file.cbz"; move that file to Ch.NNN.cbz in the series folder
+    cbz="$(sed -n 's/^[0-9]* pages -> //p' "$LOGTMP/$i.log" | tail -n 1)"
+    dest="$DEST_DIR/Ch.$(pad_num3 "${DL_NUM[i]}").cbz"
+    if [[ -f $cbz ]] && mv -f -- "$cbz" "$dest"; then
+      echo "moved to $dest" >> "$LOGTMP/$i.log"; MOVED=$((MOVED + 1))
+    else
+      echo "could not move '$cbz' to '$dest'" >> "$LOGTMP/$i.log"; ST[i]=failed
+    fi
+  fi
   { printf '\n=== Chapter %s  %s  [%s]\n' "${DL_NUM[i]}" "${DL_URL[i]}" "${ST[i]}"
     cat "$LOGTMP/$i.log"; } >> "$LOG"
   PID[i]=""
@@ -410,6 +471,28 @@ while (( finished < N )); do
 done
 printf '\e[?25h'
 
+# ---- 5a. fix file permissions on the library host ----------------------------
+# Pings the komga-perms service (komga_perms_server.py on the machine that holds the library) so the new
+# files get the owner/permissions Komga needs. Done before Komga scans. A failure only prints a warning.
+if [[ -n $DEST_DIR && -n $KOMGA_PERMS_URL ]] && (( MOVED > 0 )); then
+  echo
+  "$PYTHON" komga_sync.py perms --url "$KOMGA_PERMS_URL" </dev/null \
+    || echo "${YEL}Permissions step failed: new files may not be readable by Komga yet.${RST}"
+fi
+
+# ---- 5b. tell Komga ----------------------------------------------------------
+# Runs even if some chapters failed, as long as at least one was moved into the library.
+if [[ -n $DEST_DIR && -n $KOMGA_URL ]] && (( MOVED > 0 )); then
+  echo
+  if [[ -z $KOMGA_USER || -z $KOMGA_PASS ]]; then
+    echo "${YEL}KOMGA_URL is set but KOMGA_USER / KOMGA_PASS are not: Komga was not told.${RST}"
+  else
+    "$PYTHON" komga_sync.py sync --url "$KOMGA_URL" --user "$KOMGA_USER" --series-dir "$DEST_DIR" \
+      ${KOMGA_DIRECTION:+--direction "$KOMGA_DIRECTION"} </dev/null \
+      || echo "${YEL}Komga step failed (files are in place; Komga will pick them up on its next scan).${RST}"
+  fi
+fi
+
 # ---- 6. summary --------------------------------------------------------------
 echo
 FAILED=()
@@ -419,4 +502,4 @@ if (( ${#FAILED[@]} )); then
   echo "Details: $LOG"
   exit 1
 fi
-echo "${GRN}All $N chapter(s) saved to $DL_DIR${RST}"
+echo "${GRN}All $N chapter(s) saved to ${DEST_DIR:-$DL_DIR}${RST}"
