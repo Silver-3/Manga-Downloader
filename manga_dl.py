@@ -151,7 +151,11 @@ _MANGAHERE_PAGED = {
 _NATO = {   # manganato.gg / nelomanga.net / vegetamanga.com share one engine (GUESS)
     "title_strip": [r"\s*[-|–—]\s*(?:Manga\s*Nato|Manga\s*Nelo|Nelo\s*Manga|Vegeta\s*Manga).*$"],
     "selector": ".container-chapter-reader img",
-    "default_profile": "cf_profile",   # Cloudflare: reuse the solved session without --profile
+    # Cloudflare keeps re-challenging Playwright's own Chromium (endless loop), so these sites run in
+    # the system Chrome, started here with a remote-debugging port. Same profile dir as
+    # manga_search.py / manga_metadata.py, so one solved check covers all three scripts.
+    "system_chrome": True,
+    "chrome_profile": "~/cf_chrome",
 }
 SITES = {
     "mangadex.org": {"handler": "mangadex"},
@@ -396,9 +400,11 @@ SITE_INFO = {
     "webtoons.com": {"status": "working", "notes": "vertical strip (always Long Strip); chapter number from ?episode_no=",
                      "example": "https://www.webtoons.com/en/action/the-player-purge-when-the-world-becomes-a-game/episode-1/viewer?title_no=11672&episode_no=1"},
     # ---- new sites (GUESS)
-    "manganato.gg": {"status": "working", "notes": "Cloudflare; uses cf_profile by default (first time: add --headed to solve the check)", "example": "https://www.manganato.gg/manga/lore-olympus/chapter-280-1"},
-    "nelomanga.net": {"status": "guess", "notes": "same engine as manganato.gg; chapter links go to vegetamanga.com; uses cf_profile by default",
+    "manganato.gg": {"status": "working", "notes": "Cloudflare; runs in the system Chrome (profile ~/cf_chrome, shared with search/metadata); first time add --headed", "example": "https://www.manganato.gg/manga/lore-olympus/chapter-280-1"},
+    "nelomanga.net": {"status": "guess", "notes": "same engine as manganato.gg; chapter links go to vegetamanga.com; runs in the system Chrome (~/cf_chrome)",
                       "example": "https://www.nelomanga.net/manga/lore-olympus/chapter-280-1"},
+    "vegetamanga.com": {"status": "working", "notes": "same engine as manganato.gg; runs in the system Chrome (profile ~/cf_chrome, shared with search/metadata); first time add --headed",
+                        "example": "https://www.vegetamanga.com/manga/infinite-decryption-the-strongest-level-0/chapter-69"},
     "mangapill.com": {"status": "guess", "example": "https://mangapill.com/chapters/2-11200000/one-piece-chapter-1200"},
     "drakecomic.net": {"status": "working", "notes": "coin-locked chapters can't be downloaded",
                        "example": "https://drakecomic.net/series/comic/i-shall-seal-the-heavens/chapter/61"},
@@ -1124,6 +1130,94 @@ def wait_for_cloudflare(page, headed: bool) -> None:
     page.wait_for_timeout(1500)   # let the real page settle after the redirect
 
 
+# ---- system Chrome (for sites where Cloudflare rejects Playwright's Chromium) -----------------
+def _find_browser(path: str | None = None) -> str | None:
+    import shutil
+    for c in ([path] if path else []) + ["chromium", "google-chrome-stable", "google-chrome",
+                                        "chrome", "brave", "brave-browser", "chromium-browser"]:
+        if c and (shutil.which(c) or Path(c).is_file()):
+            return shutil.which(c) or c
+    return None
+
+
+def launch_system_chrome(profile: str | Path, headed: bool):
+    """Start the system Chrome/Chromium with its own profile dir and a debugging port. Returns
+    (handle, cdp_url); handle.quit(browser) closes it gracefully so the profile keeps its cookies.
+    Headless runs use Xvfb when installed (Cloudflare rejects real headless Chrome)."""
+    import atexit
+    import shutil
+    import socket
+    import subprocess
+    exe = _find_browser(os.environ.get("MANGA_BROWSER"))
+    if not exe:
+        raise RuntimeError("no chromium/chrome/brave found on PATH (set MANGA_BROWSER=/path/to/it)")
+    with socket.socket() as so:
+        so.bind(("127.0.0.1", 0))
+        port = so.getsockname()[1]
+    prof = Path(profile).expanduser().resolve()
+    prof.mkdir(parents=True, exist_ok=True)
+    cmd = [exe, f"--remote-debugging-port={port}", f"--user-data-dir={prof}",
+           "--no-first-run", "--no-default-browser-check", "--disable-background-networking"]
+    cmd += os.environ.get("MANGA_BROWSER_ARGS", "").split()      # e.g. --no-sandbox inside a container
+    env, extra = None, []
+    if not headed:
+        xvfb = shutil.which("Xvfb")
+        if xvfb:
+            xp = subprocess.Popen([xvfb, "-displayfd", "1", "-screen", "0", "1280x2000x24", "-nolisten", "tcp"],
+                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+            num = (xp.stdout.readline() or "").strip()
+            if num.isdigit():
+                extra.append(xp)
+                env = {k: v for k, v in os.environ.items() if k != "WAYLAND_DISPLAY"}
+                env["DISPLAY"] = f":{num}"
+                cmd += ["--ozone-platform=x11", "--window-size=1280,2000", "--window-position=0,0"]
+            else:
+                xp.terminate()
+        if env is None:
+            print("      (no Xvfb found: using headless, which Cloudflare often rejects. "
+                  "Arch: sudo pacman -S xorg-server-xvfb; or add --headed)", file=sys.stderr)
+            cmd += ["--headless=new", "--window-size=1280,2000",
+                    "--user-agent=" + UA.replace("HeadlessChrome", "Chrome")]
+    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
+    extra.append(proc)
+
+    class _Handle:
+        def terminate(self):
+            for q in reversed(extra):
+                try:
+                    q.terminate()
+                except Exception:
+                    pass
+
+        def quit(self, browser=None, secs: float = 10):
+            try:
+                if browser is not None:
+                    browser.new_browser_cdp_session().send("Browser.close")
+            except Exception:
+                pass
+            try:
+                proc.wait(timeout=secs)
+            except Exception:
+                pass
+            self.terminate()
+
+    h = _Handle()
+    atexit.register(h.terminate)          # never leave a browser running after an error
+    url = f"http://127.0.0.1:{port}"
+    for _ in range(80):
+        try:
+            urllib.request.urlopen(url + "/json/version", timeout=1).read()
+            return h, url
+        except Exception:
+            if proc.poll() is not None:
+                h.terminate()
+                raise RuntimeError(f"{exe} exited at once (is another copy using {prof}? "
+                                   f"close it, or search/metadata still running)")
+            time.sleep(0.25)
+    h.terminate()
+    raise RuntimeError("browser did not open its debugging port")
+
+
 # ---- main download ----------------------------------------------------------
 def download_chapter(url: str, out_dir: str | Path = ".", headed: bool = False,
                      debug: bool = False, profile: str | Path | None = None) -> Path:
@@ -1148,7 +1242,24 @@ def download_chapter(url: str, out_dir: str | Path = ".", headed: bool = False,
     net_images: dict[str, tuple[str, bytes]] = {}  # fallback: sniffed responses
 
     with sync_playwright() as pw:
-        if profile:   # persistent profile keeps cookies (e.g. a solved Cloudflare check)
+        grp = None
+        if cfg.get("system_chrome"):          # Cloudflare loops on Playwright's Chromium: use the system Chrome
+            try:
+                grp, cdp = launch_system_chrome(profile or cfg.get("chrome_profile", "~/cf_chrome"), headed)
+                browser = pw.chromium.connect_over_cdp(cdp)
+                ctx = browser.contexts[0] if browser.contexts else browser.new_context()
+                page = ctx.pages[0] if ctx.pages else ctx.new_page()
+                if not headed:
+                    page.set_viewport_size(VIEWPORT)      # tall viewport: scrolling readers load more per step
+            except Exception as e:
+                print(f"      (system Chrome not used: {e}; falling back to Playwright's Chromium)", file=sys.stderr)
+                if grp:
+                    grp.terminate()
+                grp = None
+                profile = profile or "cf_profile"
+        if grp:
+            pass
+        elif profile:   # persistent profile keeps cookies (e.g. a solved Cloudflare check)
             ctx = pw.chromium.launch_persistent_context(
                 str(profile), headless=not headed, user_agent=UA, viewport=VIEWPORT,
                 args=BROWSER_ARGS)
@@ -1158,7 +1269,8 @@ def download_chapter(url: str, out_dir: str | Path = ".", headed: bool = False,
             browser = pw.chromium.launch(headless=not headed, args=BROWSER_ARGS)
             ctx = browser.new_context(user_agent=UA, viewport=VIEWPORT)
             page = ctx.new_page()
-        ctx.add_init_script(HIDE_WEBDRIVER)
+        if not grp:                           # real Chrome has no webdriver flag to hide
+            ctx.add_init_script(HIDE_WEBDRIVER)
 
         def on_response(resp):
             try:
@@ -1341,7 +1453,13 @@ def download_chapter(url: str, out_dir: str | Path = ".", headed: bool = False,
             ]
             (DEBUG_DIR / f"debug_{tag}.txt").write_text("\n".join(lines), encoding="utf-8")
             print(f"debug files: {DEBUG_DIR}/debug_{tag}.txt / .png / .html", file=sys.stderr)
-        if browser:
+        if grp:
+            grp.quit(browser)             # graceful: the profile keeps the Cloudflare cookie
+            try:
+                browser.close()
+            except Exception:
+                pass
+        elif browser:
             browser.close()
         else:
             ctx.close()

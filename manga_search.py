@@ -100,6 +100,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
 import time
@@ -279,6 +280,12 @@ SEARCH: dict[str, dict] = {
                       "chapters_api": {"url": "/api/manga/{id}/chapters?limit=-1&offset=0",
                                        "chapter_url": "/manga/{slug}/chapter-{num}"},
                       "launch": True, "profile": "~/cf_chrome"},
+    "vegetamanga.com": {"status": "working", "host": "www.vegetamanga.com",       # nelomanga's chapter host
+                        "search": ["/search/story/{q}", "/search?q={q}"],
+                        "chapter_selector": ".chapter-list a",
+                        "chapters_api": {"url": "/api/manga/{id}/chapters?limit=-1&offset=0",
+                                         "chapter_url": "/manga/{slug}/chapter-{num}"},
+                        "launch": True, "profile": "~/cf_chrome"},
     "mangapill.com": {"status": "guess", "search": ["/search?q={q}"],
                       "result_selector": 'a[href^="/manga/"]',
                       "chapter_selector": '#chapters a[href^="/chapters/"]'},
@@ -1374,17 +1381,17 @@ def launch_for_cdp(args):
     import socket
     import subprocess
     import urllib.request
-    exe = _find_browser(getattr(args, "browser_path", None))
+    exe = _find_browser(getattr(args, "browser_path", None) or os.environ.get("MANGA_BROWSER"))
     if not exe:
         raise SystemExit("--launch: no chromium/chrome/brave found on PATH; give --browser-path /path/to/it")
     with socket.socket() as so:
         so.bind(("127.0.0.1", 0))
         port = so.getsockname()[1]
     prof = Path(args.profile or "~/cf_chrome").expanduser().resolve()
-    import os
     import shutil
     cmd = [exe, f"--remote-debugging-port={port}", f"--user-data-dir={prof}",
            "--no-first-run", "--no-default-browser-check", "--disable-background-networking"]
+    cmd += os.environ.get("MANGA_BROWSER_ARGS", "").split()      # e.g. --no-sandbox inside a container
     env, extra = None, []
     if not args.headed:
         # Cloudflare fingerprints headless Chromium and fails the check. A normal (headed) browser

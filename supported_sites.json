@@ -285,7 +285,7 @@
       },
       "score": 0.0,
       "example": "https://www.manganato.gg/manga/lore-olympus/chapter-280-1",
-      "notes": "Cloudflare; uses cf_profile by default (first time: add --headed to solve the check)"
+      "notes": "Cloudflare; runs in the system Chrome (profile ~/cf_chrome, shared with search/metadata); first time add --headed"
     },
     {
       "domain": "mangapill.com",
@@ -305,11 +305,11 @@
       "status": {
         "download": "guess",
         "search": "guess",
-        "metadata": "guess"
+        "metadata": "configured"
       },
       "score": 0.0,
       "example": "https://www.nelomanga.net/manga/lore-olympus/chapter-280-1",
-      "notes": "same engine as manganato.gg; chapter links go to vegetamanga.com; uses cf_profile by default"
+      "notes": "same engine as manganato.gg; chapter links go to vegetamanga.com; runs in the system Chrome (~/cf_chrome)"
     },
     {
       "domain": "toonkotsu.com",
@@ -327,13 +327,13 @@
       "domain": "vegetamanga.com",
       "mode": "browser",
       "status": {
-        "download": "guess",
-        "search": "guess",
-        "metadata": "guess"
+        "download": "working",
+        "search": "working",
+        "metadata": "working"
       },
       "score": 0.0,
-      "example": null,
-      "notes": ""
+      "example": "https://www.vegetamanga.com/manga/infinite-decryption-the-strongest-level-0/chapter-69",
+      "notes": "same engine as manganato.gg; runs in the system Chrome (profile ~/cf_chrome, shared with search/metadata); first time add --headed"
     }
   ]
 }

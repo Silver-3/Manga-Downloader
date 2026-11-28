@@ -128,6 +128,20 @@ _MADARA = {
     "artist_selector": ".artist-content a",
 }
 
+# manganato.gg / nelomanga.net / vegetamanga.com: one engine. Info block is <ul class="manga-info-text">:
+# "Author(s) : RAIN", "Status : Ongoing", a genres <li>. og:description is site boilerplate; the real synopsis
+# is #contentBox ("<TITLE> summary: ... (Source: WEBTOON)"). No Type field: "(Source: WEBTOON)" in the synopsis
+# gives webtoon, otherwise the page shapes of chapter 1 decide. If #contentBox is missing the generic reader runs.
+_NATO = {
+    "title_selector": ".manga-info-text h1",
+    "description_selector": "#contentBox", "description_exact": True,
+    "description_strip": [r"^.*?\bsummary\s*:\s*", r"\s*\(Source:[^)]*\)\s*$"],
+    "type_from_description": r"\(Source:\s*(webtoons?)\s*\)",
+    "genre_selector": "li.genres a",
+    "no_artist": True,
+    "page_ratio": True,
+}
+
 META: dict[str, dict] = {
     # official API
     "mangadex.org": {"handler": "mangadex", "status": "working"},
@@ -300,18 +314,10 @@ META: dict[str, dict] = {
         "type_url_regex": r"(webtoon)s\.com",
     },
     # ---- new sites (GUESS)
-    # Info block is <ul class="manga-info-text">: "Author(s) : RAIN", "Status : Ongoing", a genres <li>.
-    # og:description is site boilerplate; the real synopsis is #contentBox ("<TITLE> summary: ... (Source: WEBTOON)").
-    # No Type field: "(Source: WEBTOON)" in the synopsis gives webtoon, otherwise the page shapes of chapter 1 decide.
-    "manganato.gg": {"status": "working",
-                     "title_selector": ".manga-info-text h1",
-                     "description_selector": "#contentBox", "description_exact": True,
-                     "description_strip": [r"^.*?\bsummary\s*:\s*", r"\s*\(Source:[^)]*\)\s*$"],
-                     "type_from_description": r"\(Source:\s*(webtoons?)\s*\)",
-                     "genre_selector": "li.genres a",
-                     "no_artist": True,
-                     "page_ratio": True},
-    "nelomanga.net": {"status": "guess"},
+    # manganato.gg / nelomanga.net / vegetamanga.com share one engine (see _NATO above). manganato.gg is confirmed.
+    "manganato.gg": {"status": "working", **_NATO},
+    "nelomanga.net": {"status": "configured", **_NATO},
+    "vegetamanga.com": {"status": "working", **_NATO},
     "mangapill.com": {"status": "guess"},
     "drakecomic.net": {"status": "working"},
 }

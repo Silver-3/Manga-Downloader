@@ -1,8 +1,8 @@
 # Manga Downloader
 
-A manga downloader made using python and indexes 20+ sites
+A manga downloader made using python and indexes 25+ sites
 
-# Supported sites (25)
+# Supported sites (26)
 - asurascans.com
 - atsu.moe
 - bato1.co.uk
@@ -25,6 +25,7 @@ A manga downloader made using python and indexes 20+ sites
 - mgeko.cc
 - nelomanga.net (in progress)
 - toonkotsu.com
+- vegetamanga.com
 - webtoons.com
 - weebcentral.com
 - zazamanga.com
