@@ -22,7 +22,8 @@ OUTPUT
 
 OPTIONS
     --stop-after N      stop searching once N sites have a match (default 3; 0 = search every
-                        site). Sites are tried in the order --list-sites shows them.
+                        site). Sites are tried in the order --list-sites shows them: best speed
+                        score first (python test_sites.py), untested sites after, alphabetically.
     --urls-site SITE    with --urls: take the links from this site instead of the best one
     --sites a,b         only these sites (substring match: --sites fanfox,mangadex)
     --include-mirrors   also search sites that mirror another one (m.fanfox.net)
@@ -53,6 +54,7 @@ SITE CONFIG KEYS (SEARCH dict below; all optional)
     result_selector  CSS selector for the <a> elements of search results (default: any link
                      whose text matches the query)
     result_wait      CSS selector to wait for on the results page (JS-rendered sites)
+    result_skip      regex; search results whose URL matches are ignored (atsu.moe: r"/novels?/")
     chapters_url     (regex, replacement) turning the series URL into the full chapter-list URL
     chapter_selector CSS selector for the chapter <a> elements (default: biggest group of
                      links that look like chapters)
@@ -112,6 +114,7 @@ from playwright.sync_api import sync_playwright
 
 from manga_dl import (BROWSER_ARGS, DEBUG_DIR, HIDE_WEBDRIVER, MD_API, UA, VIEWPORT, _api_json,
                       site_tag, supported_sites, wait_for_cloudflare)
+from site_scores import site_score
 
 # ---- tunables ---------------------------------------------------------------
 MIN_SCORE = 0.6         # a result's title must score at least this against the query
@@ -144,6 +147,7 @@ SEARCH: dict[str, dict] = {
     # the series page only renders ~9 rows of a virtual list (and embeds 20 chapters); the full
     # list comes from this JSON endpoint ({id} = last part of the series URL)
     "atsu.moe": {"status": "working", "search": ["/explore?search={q}"],
+                 "result_skip": r"/novels?/",     # novels are listed next to manga and have no manga reader
                  "chapters_api": {"url": "/api/manga/allChapters?mangaId={id}",
                                   "chapter_url": "/read/{id}/{cid}"}},
     "bato1.co.uk": {"status": "working", "search": ["/filter?keyword={q}"]},
@@ -467,6 +471,8 @@ def pick_candidates(raw: list[dict], query: str, host: str, search_url: str, cfg
     for r in raw:
         href = canon(r["href"])
         p = urlparse(href)
+        if cfg.get("result_skip") and re.search(cfg["result_skip"], href):
+            continue                       # e.g. atsu.moe /novel/ pages: light novels, not manga
         if not same_site(href, host) or p.path == "/" or (r.get("nav") and not scoped):
             continue
         if p.path.rstrip("/") == search_path or (not scoped and SKIP_PATH_RE.search(href)):
@@ -1542,7 +1548,8 @@ def main() -> None:
             cfg = site_cfg(d)
             kind = ("disabled" if cfg.get("disabled") else "api" if cfg.get("handler")
                     else "configured" if cfg.get("search") else "generic")
-            print(f"{cfg.get('status', 'guess'):<8} {kind:<11} {d}")
+            sc = site_score(d)
+            print(f"{(f'{sc:.2f}' if sc else '-'):>6} {cfg.get('status', 'guess'):<8} {kind:<11} {d}")
         return
     if not domains:
         sys.exit("No matching sites (see --list-sites).")

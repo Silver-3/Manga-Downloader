@@ -4,7 +4,7 @@
 #
 #   ./mangacli.sh
 #
-# Flow: ask for a name -> manga_search.py finds up to 5 sources (most chapters first)
+# Flow: ask for a name -> manga_search.py finds up to 5 sources (best speed score first, see test_sites.py)
 #       -> tick up to 3 sources to download from -> pick the site the series info (ComicInfo.xml) comes from
 #       -> tick chapters (all are ticked to start) -> manga_dl.py downloads them with a live progress list.
 #
@@ -193,11 +193,12 @@ if [[ ! -s $JSON ]]; then
   exit 1
 fi
 
-SRC_CNT=(); SRC_DOM=(); SRC_URL=(); SRC_TITLE=()
-while IFS=$'\t' read -r cnt dom url title; do
-  SRC_CNT+=("$cnt"); SRC_DOM+=("$dom"); SRC_URL+=("$url"); SRC_TITLE+=("$title")
+SRC_CNT=(); SRC_DOM=(); SRC_URL=(); SRC_TITLE=(); SRC_SCORE=()
+while IFS=$'\t' read -r cnt dom score url title; do
+  SRC_CNT+=("$cnt"); SRC_DOM+=("$dom"); SRC_SCORE+=("$score"); SRC_URL+=("$url"); SRC_TITLE+=("$title")
 done < <("$PYTHON" - "$JSON" "$FIND_SITES" <<'PY'
 import json, sys
+from site_scores import site_score      # speed scores from test_sites.py (0 = not tested)
 rows = []
 for r in json.load(open(sys.argv[1], encoding="utf-8")):
     if r.get("error") or not r.get("series"):
@@ -206,9 +207,9 @@ for r in json.load(open(sys.argv[1], encoding="utf-8")):
     if s.get("chapter_count", 0) > 0:
         rows.append((s["chapter_count"], r["domain"], s.get("url", "").replace("\t", ""),
                      s["title"].replace("\t", " ")))
-rows.sort(key=lambda x: -x[0])
+rows.sort(key=lambda x: (-site_score(x[1]), -x[0]))      # best score first, then most chapters
 for c, d, u, t in rows[:int(sys.argv[2])]:
-    print(f"{c}\t{d}\t{u}\t{t}")
+    print(f"{c}\t{d}\t{site_score(d):.2f}\t{u}\t{t}")
 PY
 )
 
@@ -241,13 +242,14 @@ pick_sources() {
     cnt=0; for ((i = 0; i < n; i++)); do (( SRC_SEL[i] )) && cnt=$((cnt + 1)); done
     frame_start
     emit ""
-    emit "${BOLD}Sources for \"$QUERY\"${RST} ${DIM}(most chapters first)${RST}"
+    emit "${BOLD}Sources for \"$QUERY\"${RST} ${DIM}(best speed score first; run test_sites.py to update scores)${RST}"
     emit "${CYN}$cnt of max $MAX_SITES sites ticked to download from${RST}"
     emit ""
     for ((i = 0; i < n; i++)); do
       (( SRC_SEL[i] )) && mark="${GRN}[x]${RST}" || mark="[ ]"
-      line=$(printf '%-24s %5s chapters   %s' "${SRC_DOM[i]}" "${SRC_CNT[i]}" \
-             "$(fit "${SRC_TITLE[i]}" $((COLS - 50)))")
+      line=$(printf '%-24s %6s score %5s chapters   %s' "${SRC_DOM[i]}" \
+             "$([[ ${SRC_SCORE[i]} == 0.00 ]] && echo - || echo "${SRC_SCORE[i]}")" "${SRC_CNT[i]}" \
+             "$(fit "${SRC_TITLE[i]}" $((COLS - 64)))")
       if (( i == cur )); then emit " ${REV}>${RST} $mark ${REV}${line}${RST}"; else emit "   $mark $line"; fi
     done
     emit ""

@@ -12,6 +12,8 @@ USAGE
     python manga_dl.py --list urls.txt [-o DIR] [--debug]    # one URL per line, '#' = comment
     python manga_dl.py --sites                               # show supported sites + status
     python manga_dl.py --write-sites [FILE]                  # write supported_sites.json
+    python test_sites.py                                     # benchmark the sites -> site_scores.json
+                                                             # (--sites / the site list are ordered by score)
 
 OPTIONS
     -o, --out DIR      where the .cbz files go (default: current directory)
@@ -98,6 +100,8 @@ from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 from playwright.sync_api import sync_playwright
+
+from site_scores import site_score   # speed scores written by test_sites.py (0 = not tested)
 
 DEBUG_DIR = Path("debug")      # --debug files (txt/png/html) go here; created when needed
 
@@ -395,7 +399,8 @@ def _metadata_status(domain: str) -> str:
 
 def supported_sites() -> list[dict]:
     """Every known site as a plain dict (the same shape supported_sites.json uses).
-    status is {"download": ..., "search": ..., "metadata": ...}."""
+    status is {"download": ..., "search": ..., "metadata": ...}. Best speed score first
+    (test_sites.py), then alphabetical; manga_search.py searches sites in this order."""
     out = []
     for domain in sorted(set(SITES) | set(SITE_INFO)):
         cfg, info = SITES.get(domain, {}), SITE_INFO.get(domain, {})
@@ -404,7 +409,9 @@ def supported_sites() -> list[dict]:
                     "status": {"download": info.get("status", "guess"),
                                "search": _search_status(domain),
                                "metadata": _metadata_status(domain)},
+                    "score": site_score(domain),
                     "example": info.get("example"), "notes": info.get("notes", "")})
+    out.sort(key=lambda r: (-r["score"], r["domain"]))
     return out
 
 
@@ -1264,10 +1271,11 @@ def main() -> None:
     args = ap.parse_args()
 
     if args.sites:
-        print(f"{'DOWNLOAD':<11} {'SEARCH':<11} {'METADATA':<11} {'MODE':<8} {'SITE':<28} NOTES")
+        print(f"{'SCORE':>6} {'DOWNLOAD':<11} {'SEARCH':<11} {'METADATA':<11} {'MODE':<8} {'SITE':<28} NOTES")
         for row in supported_sites():
             st = row["status"]
-            print(f"{st['download']:<11} {st['search']:<11} {st['metadata']:<11} {row['mode']:<8} "
+            score = f"{row['score']:.2f}" if row["score"] else "-"
+            print(f"{score:>6} {st['download']:<11} {st['search']:<11} {st['metadata']:<11} {row['mode']:<8} "
                   f"{row['domain']:<28} {row['notes']}")
         return
     if args.write_sites:
