@@ -151,6 +151,7 @@ _MANGAHERE_PAGED = {
 _NATO = {   # manganato.gg / nelomanga.net / vegetamanga.com share one engine (GUESS)
     "title_strip": [r"\s*[-|–—]\s*(?:Manga\s*Nato|Manga\s*Nelo|Nelo\s*Manga|Vegeta\s*Manga).*$"],
     "selector": ".container-chapter-reader img",
+    "default_profile": "cf_profile",   # Cloudflare: reuse the solved session without --profile
 }
 SITES = {
     "mangadex.org": {"handler": "mangadex"},
@@ -395,8 +396,8 @@ SITE_INFO = {
     "webtoons.com": {"status": "working", "notes": "vertical strip (always Long Strip); chapter number from ?episode_no=",
                      "example": "https://www.webtoons.com/en/action/the-player-purge-when-the-world-becomes-a-game/episode-1/viewer?title_no=11672&episode_no=1"},
     # ---- new sites (GUESS)
-    "manganato.gg": {"status": "guess", "example": "https://www.manganato.gg/manga/lore-olympus/chapter-280-1"},
-    "nelomanga.net": {"status": "guess", "notes": "same engine as manganato.gg; chapter links go to vegetamanga.com",
+    "manganato.gg": {"status": "working", "notes": "Cloudflare; uses cf_profile by default (first time: add --headed to solve the check)", "example": "https://www.manganato.gg/manga/lore-olympus/chapter-280-1"},
+    "nelomanga.net": {"status": "guess", "notes": "same engine as manganato.gg; chapter links go to vegetamanga.com; uses cf_profile by default",
                       "example": "https://www.nelomanga.net/manga/lore-olympus/chapter-280-1"},
     "mangapill.com": {"status": "guess", "example": "https://mangapill.com/chapters/2-11200000/one-piece-chapter-1200"},
     "drakecomic.net": {"status": "working", "notes": "coin-locked chapters can't be downloaded",
@@ -1069,21 +1070,57 @@ def _cf_blocked(page) -> bool:
     return t.startswith("just a moment") or "attention required" in t or "checking your browser" in t
 
 
+def _cf_click_box(page) -> bool:
+    """Click the Cloudflare Turnstile checkbox (by coordinates: the widget is an iframe whose
+    inside can't be reached with selectors). True if a checkbox was found and clicked."""
+    for fr in page.frames:
+        if "challenges.cloudflare.com" not in fr.url:
+            continue
+        try:
+            el = fr.frame_element()
+            el.scroll_into_view_if_needed(timeout=1500)
+            box = el.bounding_box()
+        except Exception:
+            continue
+        if not box or box["width"] < 50 or box["height"] < 20:
+            continue
+        x, y = box["x"] + min(30.0, box["width"] / 4), box["y"] + box["height"] / 2
+        try:
+            page.mouse.move(x - 80, y + 25, steps=8)      # approach like a hand would
+            page.mouse.move(x, y, steps=12)
+            page.wait_for_timeout(300)
+            page.mouse.click(x, y)
+            return True
+        except Exception:
+            return False
+    return False
+
+
 def wait_for_cloudflare(page, headed: bool) -> None:
-    """Wait out a Cloudflare 'Just a moment...' check; raise with advice if it won't clear."""
+    """Wait out a Cloudflare 'Just a moment...' check, clicking its checkbox ourselves;
+    raise with advice if it won't clear. Headed runs can still be ticked by hand meanwhile."""
     if not _cf_blocked(page):
         return
     limit = CF_WAIT_HEADED if headed else CF_WAIT_HEADLESS
-    if headed:
-        print("Cloudflare check: tick the box / wait in the browser window...", file=sys.stderr)
+    print("Cloudflare check: clicking the box automatically"
+          + (" (tick it yourself in the window if that doesn't clear it)..." if headed else "..."),
+          file=sys.stderr)
     t0 = time.time()
+    clicks, last = 0, -99.0
     while _cf_blocked(page) and time.time() - t0 < limit:
-        page.wait_for_timeout(1500)
+        now = time.time() - t0
+        if clicks < 5 and now - last >= 8:        # retry every 8 s; the widget may appear late
+            if _cf_click_box(page):
+                clicks += 1
+                last = now
+        page.wait_for_timeout(1000)
     if _cf_blocked(page):
         raise RuntimeError(
-            "Blocked by a Cloudflare check that automation can't pass. Solve it once by hand:\n"
+            "Blocked by a Cloudflare check that automation can't pass"
+            + (f" (clicked the box {clicks}x)" if clicks else " (no checkbox appeared)") + ".\n"
+            "Solve it once by hand:\n"
             "  python manga_dl.py <url> --headed --profile cf_profile\n"
-            "then later runs with  --profile cf_profile  reuse the cleared session.")
+            "then later runs reuse the cleared session.")
     page.wait_for_timeout(1500)   # let the real page settle after the redirect
 
 

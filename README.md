@@ -19,7 +19,7 @@ A manga downloader made using python and indexes 20+ sites
 - mangago.me
 - mangahere.cc
 - mangakatana.com
-- manganato.gg (in progress)
+- manganato.gg
 - mangapill.com (in progress)
 - mangaplus.shueisha.co.jp
 - mgeko.cc

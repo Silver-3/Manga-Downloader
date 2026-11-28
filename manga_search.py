@@ -261,13 +261,24 @@ SEARCH: dict[str, dict] = {
     "weebcentral.com": {"status": "working", "search": ["/search?text={q}"],
                         "chapters_url": (r"^(https?://[^/]+/series/[^/]+)/.*$", r"\1/full-chapter-list")},
     "zazamanga.com": {"status": "working", "host": "www.zazamanga.com", **_MADARA},
-    # ---- new sites (GUESS)
-    "manganato.gg": {"status": "guess", "host": "www.manganato.gg",
+    # ---- new sites (manganato.gg confirmed; the rest GUESS)
+    # manganato.gg / nelomanga.net: the search pages sit behind a Cloudflare Turnstile that keeps
+    # re-challenging Playwright's own Chromium, so they run in the self-launched system Chrome
+    # (profile ~/cf_chrome) like comix.to / toonkotsu.com. First run: add --headed and tick the box.
+    "manganato.gg": {"status": "working", "host": "www.manganato.gg",
                      "search": ["/search/story/{q}", "/search?q={q}"],
-                     "chapter_selector": ".chapter-list a"},
+                     "chapter_selector": ".chapter-list a",
+                     # the page only renders the newest 50 rows; the rest come from
+                     # data-api-url="/api/manga/__SLUG__/chapters" (limit=-1 = everything)
+                     "chapters_api": {"url": "/api/manga/{id}/chapters?limit=-1&offset=0",
+                                      "chapter_url": "/manga/{slug}/chapter-{num}"},
+                     "launch": True, "profile": "~/cf_chrome"},
     "nelomanga.net": {"status": "guess", "host": "www.nelomanga.net",
                       "search": ["/search/story/{q}", "/search?q={q}"],
-                      "chapter_selector": ".chapter-list a"},   # rows link to vegetamanga.com
+                      "chapter_selector": ".chapter-list a",    # rows link to vegetamanga.com
+                      "chapters_api": {"url": "/api/manga/{id}/chapters?limit=-1&offset=0",
+                                       "chapter_url": "/manga/{slug}/chapter-{num}"},
+                      "launch": True, "profile": "~/cf_chrome"},
     "mangapill.com": {"status": "guess", "search": ["/search?q={q}"],
                       "result_selector": 'a[href^="/manga/"]',
                       "chapter_selector": '#chapters a[href^="/chapters/"]'},
@@ -695,7 +706,15 @@ def _chapter_dicts(node) -> list[dict]:
         elif isinstance(n, list):
             for i in n:                    # some APIs call it chapter_id / chapterId
                 if isinstance(i, dict) and i.get("id") is None:
-                    i["id"] = i.get("chapter_id", i.get("chapterId"))
+                    i["id"] = next((i[k] for k in ("chapter_id", "chapterId", "chapter_slug", "slug")
+                                    if i.get(k) is not None), None)
+                if isinstance(i, dict) and i.get("number") is None:
+                    for k in ("chapter_num", "chapterNumber", "chapter_number", "num"):
+                        if i.get(k) is not None:
+                            i["number"] = i[k]
+                            break
+                if isinstance(i, dict) and not i.get("title"):
+                    i["title"] = i.get("chapter_name") or i.get("name") or ""
             items = [i for i in n if isinstance(i, dict) and i.get("id") is not None
                      and (i.get("number") is not None or i.get("title"))]
             if len(items) > len(best):
@@ -1397,6 +1416,21 @@ def launch_for_cdp(args):
                     q.terminate()
                 except Exception:
                     pass
+
+        def quit(self, browser=None, secs: float = 10):
+            """Ask the browser to close itself (Browser.close) so it writes its cookies to the
+            profile; a plain SIGTERM right after the run can lose the Cloudflare cookie that
+            was just earned, which is what made the check come back on the next run."""
+            try:
+                if browser is not None:
+                    browser.new_browser_cdp_session().send("Browser.close")
+            except Exception:
+                pass
+            try:
+                proc.wait(timeout=secs)
+            except Exception:
+                pass
+            self.terminate()
     url = f"http://127.0.0.1:{port}"
     for _ in range(80):
         try:
@@ -1424,9 +1458,10 @@ def site_context(pw, ctx, domain: str, args):
         yield ctx
         return
     sub = argparse.Namespace(**vars(args))
-    sub.profile = cfg.get("profile", "~/cf_chrome")
+    sub.profile = getattr(args, "profile", None) or cfg.get("profile", "~/cf_chrome")
     try:
         proc, url = launch_for_cdp(sub)
+        print(f"      (browser profile: {Path(sub.profile).expanduser()})", file=sys.stderr)
     except SystemExit as e:
         print(f"      (auto-launch skipped: {e}; using the default browser)", file=sys.stderr)
         yield ctx
@@ -1436,11 +1471,12 @@ def site_context(pw, ctx, domain: str, args):
         br = pw.chromium.connect_over_cdp(url)
         yield br.contexts[0] if br.contexts else br.new_context()
     finally:
+        proc.quit(br)              # graceful: lets Chrome save the profile's cookies first
         try:
             if br:
                 br.close()
-        finally:
-            proc.terminate()
+        except Exception:
+            pass
 
 
 def open_browser(pw, args):
@@ -1512,12 +1548,13 @@ def search_all(query: str, sites: list[str] | None = None, *, headed: bool = Fal
                           file=sys.stderr)
                     break
         finally:
+            if proc:
+                proc.quit(browser)
             try:
                 if browser or ctx:
                     (browser or ctx).close()
-            finally:
-                if proc:
-                    proc.terminate()
+            except Exception:
+                pass
     return results
 
 

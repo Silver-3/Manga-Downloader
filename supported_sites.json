@@ -279,13 +279,13 @@
       "domain": "manganato.gg",
       "mode": "browser",
       "status": {
-        "download": "guess",
-        "search": "guess",
-        "metadata": "guess"
+        "download": "working",
+        "search": "working",
+        "metadata": "working"
       },
       "score": 0.0,
       "example": "https://www.manganato.gg/manga/lore-olympus/chapter-280-1",
-      "notes": ""
+      "notes": "Cloudflare; uses cf_profile by default (first time: add --headed to solve the check)"
     },
     {
       "domain": "mangapill.com",
@@ -309,7 +309,7 @@
       },
       "score": 0.0,
       "example": "https://www.nelomanga.net/manga/lore-olympus/chapter-280-1",
-      "notes": "same engine as manganato.gg; chapter links go to vegetamanga.com"
+      "notes": "same engine as manganato.gg; chapter links go to vegetamanga.com; uses cf_profile by default"
     },
     {
       "domain": "toonkotsu.com",

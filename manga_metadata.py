@@ -70,6 +70,10 @@ SITE CONFIG KEYS (META dict below; all optional)
                          r"-(manhwa|manhua|webtoon)/?$"); manhwa / manhua / webtoon add "Long Strip"
     genre_class_prefix   add the genres found as CSS classes with this prefix on the first element that has them
                          (WordPress posts: "wp-manga-genre-"; "wp-manga-genre-martial-arts" -> "Martial Arts"). Joined to genre_selector's.
+    description_strip    list of regexes removed (once, first match) from the synopsis: site boilerplate around it
+    type_from_description  regex run on the raw synopsis when no type was found (group 1 = the type; "(Source: WEBTOON)")
+    page_ratio           True = when nothing says Long Strip, open chapter 1 and measure its page shapes with
+                         manga_dl's image_size / LONG_STRIP_RATIO (median height/width >= 3 adds "Long Strip")
     no_artist            True = the site has no artist field; drop whatever the generic reader guessed
     no_author / no_year  same for the author / year (e.g. a "Release" year that is the upload year)
     page_json            name of a window.<name> object holding the series data (read instead of the
@@ -296,7 +300,17 @@ META: dict[str, dict] = {
         "type_url_regex": r"(webtoon)s\.com",
     },
     # ---- new sites (GUESS)
-    "manganato.gg": {"status": "guess"},
+    # Info block is <ul class="manga-info-text">: "Author(s) : RAIN", "Status : Ongoing", a genres <li>.
+    # og:description is site boilerplate; the real synopsis is #contentBox ("<TITLE> summary: ... (Source: WEBTOON)").
+    # No Type field: "(Source: WEBTOON)" in the synopsis gives webtoon, otherwise the page shapes of chapter 1 decide.
+    "manganato.gg": {"status": "working",
+                     "title_selector": ".manga-info-text h1",
+                     "description_selector": "#contentBox", "description_exact": True,
+                     "description_strip": [r"^.*?\bsummary\s*:\s*", r"\s*\(Source:[^)]*\)\s*$"],
+                     "type_from_description": r"\(Source:\s*(webtoons?)\s*\)",
+                     "genre_selector": "li.genres a",
+                     "no_artist": True,
+                     "page_ratio": True},
     "nelomanga.net": {"status": "guess"},
     "mangapill.com": {"status": "guess"},
     "drakecomic.net": {"status": "working"},
@@ -571,6 +585,19 @@ JS_META = r"""
     }
     return null;
   };
+  // \"Author(s) : RAIN\" in ONE element (manganato.gg <li>): label and value share the text node
+  const inlineText = (labels) => {
+    const rx = new RegExp('^(?:' + labels + ')\\s*(?:\\(s\\))?\\s*[:：]\\s*(.+)$', 'i');
+    let best = '', bestLen = 1e9;
+    for (const el of document.querySelectorAll('li, p, div, span, td')) {
+      if (inChrome(el)) continue;
+      const tx = clean(el.textContent);
+      if (tx.length > 200 || tx.length >= bestLen) continue;
+      const m = rx.exec(tx);
+      if (m && m[m.length - 1] && m[m.length - 1].trim()) { best = m[m.length - 1].trim(); bestLen = tx.length; }
+    }
+    return best;
+  };
   const labelText = (re) => { const b = labelBox(re); return b ? b.text : ''; };
   const labelLinks = (re) => { const b = labelBox(re); return b ? b.links.map(a => clean(a.textContent)) : []; };
 
@@ -659,15 +686,19 @@ JS_META = r"""
     v = ldNames(ldv); if (v.length) { out.how[how] = 'json-ld'; return v; }
     v = labelLinks(re); if (v.length) { out.how[how] = 'label links'; return v; }
     const tx = labelText(re); if (tx) { out.how[how] = 'label text'; return [tx]; }
+    const il = inlineText(inlineLabels[how] || ''); if (il) { out.how[how] = 'inline label'; return [il]; }
     return [];
   };
+  const inlineLabels = {authors: 'authors?|writers?|story(?: by)?|original story|mangaka|created by',
+                        artists: 'artists?|art(?: by)?|illustrators?|artwork'};
   out.authors = people(cfg.author_selector, item && item.author, /^(authors?|writers?|story( by)?|original story|mangaka|created by)\s*[:：]?$/i, 'authors');
   out.artists = people(cfg.artist_selector, item && item.illustrator, /^(artists?|art( by)?|illustrators?|artwork)\s*[:：]?$/i, 'artists');
   let st = all(cfg.status_selector).map(e => clean(e.textContent))[0] || labelText(/^status\s*[:：]?$/i);
   if (st) out.how.status = cfg.status_selector ? 'status_selector' : 'label'; out.status = st;
   let yr = all(cfg.year_selector).map(e => clean(e.textContent))[0] || labelText(/^(year|released?|release (year|date)|published|publication)\s*[:：]?$/i);
   if (yr) out.how.year = cfg.year_selector ? 'year_selector' : 'label'; out.year = yr;
-  let ty = all(cfg.type_selector).map(e => clean(e.textContent))[0] || labelText(/^type\s*[:：]?$/i);
+  let ty = all(cfg.type_selector).map(e => clean(e.textContent))[0] || labelText(/^type\s*[:：]?$/i)
+           || inlineText('type|format');
   if (ty) out.how.type = cfg.type_selector ? 'type_selector' : 'label'; out.type = ty;
   return out;
 }
@@ -690,6 +721,68 @@ def parse_page_meta(raw: dict, fallback_title: str) -> Meta:
                 authors=[a for a in split_names(raw.get("authors") or []) if a.lower() not in PLACEHOLDER_NAMES],
                 artists=[a for a in split_names(raw.get("artists") or []) if a.lower() not in PLACEHOLDER_NAMES],
                 status=status.lower(), year=year)
+
+
+JS_FIRST_CHAPTER = r"""
+() => {
+  const num = (s) => { const m = /chapter[-_\s\/]*(\d+(?:[.-]\d+)?)/i.exec(s); return m ? parseFloat(m[1].replace('-', '.')) : null; };
+  const all = [...document.querySelectorAll('a[href]')].filter(a => !a.closest('header, nav, footer'));
+  const start = all.find(a => /^(start reading|read first|first chapter|read now)/i.test((a.textContent || '').trim()));
+  if (start) return start.href;
+  const base = location.pathname.replace(/\/$/, '') + '/';
+  const own = all.filter(a => a.pathname.startsWith(base));
+  let best = null, bn = 1e9;
+  for (const a of (own.length ? own : all)) { const n = num(a.href); if (n !== null && n < bn) { bn = n; best = a.href; } }
+  return best;
+}
+"""
+
+JS_PAGE_IMAGES = r"""
+(sel) => [...document.querySelectorAll(sel || 'img')].map(i => ({
+  src: i.currentSrc || i.getAttribute('data-src') || i.getAttribute('data-lazy-src') || i.src || '',
+  w: i.naturalWidth || 0, h: i.naturalHeight || 0})).filter(i => i.src && !i.src.startsWith('data:'))
+"""
+
+
+def chapter_page_shape(page, cfg: dict, dbg: "MDbg") -> bool | None:
+    """Open the series' first chapter and measure its images with manga_dl's image_size /
+    LONG_STRIP_RATIO. True = vertical strip, False = paged, None = could not tell."""
+    import statistics
+    from manga_dl import LONG_STRIP_RATIO, image_size, site_config
+    from manga_search import ev, load
+    first = ev(page, JS_FIRST_CHAPTER)
+    if not first:
+        dbg.log("  page shape: no first-chapter link found")
+        return None
+    dbg.log(f"  page shape: opening {first}")
+    load(page, first, False, None)
+    sel = site_config(first).get("selector")
+    for _ in range(8):                                   # lazy images load as the page scrolls
+        ev(page, "() => window.scrollBy(0, window.innerHeight)")
+        page.wait_for_timeout(350)
+    imgs = ev(page, JS_PAGE_IMAGES, sel) or []
+    if len(imgs) > 8:                                    # an even sample is enough
+        imgs = [imgs[round(i * (len(imgs) - 1) / 7)] for i in range(8)]
+    ratios = []
+    for im in imgs:
+        size = None
+        try:
+            resp = page.context.request.get(im["src"], headers={"Referer": first}, timeout=15000)
+            if resp.ok:
+                size = image_size(resp.body()[:262144])
+        except Exception:
+            pass
+        if not size and im["w"] and im["h"]:             # header unreadable: use the size the browser decoded
+            size = (im["w"], im["h"])
+        if size and size[0] >= 200 and size[1] > 0:
+            ratios.append(size[1] / size[0])
+    if not ratios:
+        dbg.log("  page shape: no measurable page images")
+        return None
+    med = statistics.median(ratios)
+    dbg.log(f"  page shape: {len(ratios)} pages, median height/width {med:.2f} "
+            f"(strip if >= {LONG_STRIP_RATIO}) -> {'Long Strip' if med >= LONG_STRIP_RATIO else 'paged'}")
+    return med >= LONG_STRIP_RATIO
 
 
 def page_meta(sctx, domain: str, url: str, cfg: dict, args, dbg: MDbg) -> Meta:
@@ -721,6 +814,15 @@ def page_meta(sctx, domain: str, url: str, cfg: dict, args, dbg: MDbg) -> Meta:
             if mt:
                 raw["type"] = mt.group(1)
                 raw.setdefault("how", {})["type"] = "type_url_regex"
+        desc_raw = raw.get("description") or ""
+        if cfg.get("type_from_description") and not (raw.get("type") or "").strip():
+            mt = re.search(cfg["type_from_description"], desc_raw, re.I)     # "(Source: WEBTOON)"
+            if mt:
+                raw["type"] = mt.group(1).lower().rstrip("s") if mt.group(1).lower().startswith("webtoon") else mt.group(1)
+                raw.setdefault("how", {})["type"] = "type_from_description"
+        for rx in cfg.get("description_strip") or []:         # site boilerplate around the synopsis
+            desc_raw = re.sub(rx, "", desc_raw, count=1, flags=re.I | re.S)
+        raw["description"] = desc_raw.strip()
         if cfg.get("no_artist"):                              # site has no artist field: ignore the generic guess
             raw["artists"] = []
         if cfg.get("no_author"):                              # site shows no author (a guess would be the site name)
@@ -732,9 +834,22 @@ def page_meta(sctx, domain: str, url: str, cfg: dict, args, dbg: MDbg) -> Meta:
             v = raw.get(k)
             dbg.log(f"  {k:<12} <- {raw.get('how', {}).get(k, '(nothing found)'):<22} {str(v)[:160]!r}")
         dbg.snap(page)
+        # No type / Long Strip signal on the page: measure chapter 1's page shapes (same test as
+        # manga_dl's cbz_page_shape: median height/width >= LONG_STRIP_RATIO means a vertical strip)
+        strip = None
+        typ0 = re.sub(r"[^a-z ]", "", (raw.get("type") or "").lower()).strip()
+        has_signal = (typ0 in LONG_STRIP_TYPES
+                      or any(str(g).lower() in LONG_STRIP_GENRES | {"long strip"} for g in raw.get("genres") or []))
+        if cfg.get("page_ratio") and not has_signal:
+            try:
+                strip = chapter_page_shape(page, cfg, dbg)
+            except Exception as e:
+                dbg.log(f"  page-shape check failed: {type(e).__name__}: {str(e).splitlines()[0][:120]}")
     finally:
         page.close()
     m = parse_page_meta(raw, "")
+    if strip and not any(g.lower() == "long strip" for g in m.genres):
+        m.genres.append("Long Strip")
     m.url = url
     return m
 
