@@ -128,8 +128,11 @@ trap 'echo; exit 130' INT TERM
 # ---- tiny frame renderer: build a block of lines, redraw it in place ---------
 FRAME=""; FRAME_LINES=0; LINES_SHOWN=0; ROWS=24; COLS=80
 
+_TS_AT=-1
 term_size() {
   local r c
+  (( SECONDS == _TS_AT )) && return          # asking the terminal forks `stty`: once a second is plenty
+  _TS_AT=$SECONDS
   read -r r c < <(stty size 2>/dev/null) && { ROWS=$r; COLS=$c; }
   (( ROWS < 10 )) && ROWS=10
   (( COLS < 40 )) && COLS=40
@@ -150,6 +153,16 @@ fit() {  # fit TEXT WIDTH -> TEXT cut to WIDTH characters
   (( w < 8 )) && w=8
   (( ${#s} > w )) && s="${s:0:w-1}…"
   printf '%s' "$s"
+}
+
+# fork-free versions of fit / pad_num for the redraw loops (result in FITV / PADV instead of stdout;
+# $(...) forks a subshell, and doing that for every visible row on every keypress made scrolling lag)
+FITV=""; PADV=""
+fitv() { local s=$1 w=$2; (( w < 8 )) && w=8; (( ${#s} > w )) && s="${s:0:w-1}…"; FITV=$s; }
+padv() {
+  local w=${1%%.*} f=""
+  [[ $1 == *.* ]] && f=".${1#*.}"
+  if [[ $w =~ ^[0-9]+$ ]]; then printf -v PADV '%03d%s' "$((10#$w))" "$f"; else PADV=$1; fi
 }
 
 # ---- keyboard ----------------------------------------------------------------
@@ -452,24 +465,27 @@ pick_chapters() {
   printf '\e[?25l\e[?7l'
   LINES_SHOWN=0
   while :; do
-    frame_start
-    view=$((ROWS - 9)); (( view < 3 )) && view=3; (( view > TOTAL )) && view=TOTAL
-    (( cur < top )) && top=$cur
-    (( cur >= top + view )) && top=$((cur - view + 1))
-    cnt=0; for ((i = 0; i < TOTAL; i++)); do (( SEL[i] )) && cnt=$((cnt + 1)); done
-    emit ""
-    emit "${BOLD}$(fit "$SERIES_TITLE" $((COLS - 20)))${RST}"
-    emit "${CYN}$cnt of $TOTAL chapters selected${RST} ${DIM}from $(fit "$SITES_LABEL" $((COLS - 40)))${RST}"
-    emit ""
-    for ((i = top; i < top + view; i++)); do
-      (( SEL[i] )) && mark="${GRN}[x]${RST}" || mark="[ ]"
-      if (( i == cur )); then emit " ${REV}>${RST} $mark ${REV}Chapter $(pad_num "${CH_NUM[i]}")${RST}  ${DIM}$(fit "${CH_SHORT[i]}" $((COLS - 24)))${RST}"
-      else emit "   $mark Chapter $(pad_num "${CH_NUM[i]}")  ${DIM}$(fit "${CH_SHORT[i]}" $((COLS - 24)))${RST}"; fi
-    done
-    emit "${DIM}  showing $((top + 1))-$((top + view)) of $TOTAL${RST}"
-    emit "${DIM}up/down move · space tick/untick · a all/none · enter download · q quit${RST}"
-    emit "${YEL}${msg}${RST}"
-    frame_flush
+    if ! read -t 0; then        # keys still queued (a held arrow): handle them first, draw once at the end
+      frame_start
+      view=$((ROWS - 9)); (( view < 3 )) && view=3; (( view > TOTAL )) && view=TOTAL
+      (( cur < top )) && top=$cur
+      (( cur >= top + view )) && top=$((cur - view + 1))
+      cnt=0; for ((i = 0; i < TOTAL; i++)); do (( SEL[i] )) && cnt=$((cnt + 1)); done
+      emit ""
+      fitv "$SERIES_TITLE" $((COLS - 20)); emit "${BOLD}${FITV}${RST}"
+      fitv "$SITES_LABEL" $((COLS - 40)); emit "${CYN}$cnt of $TOTAL chapters selected${RST} ${DIM}from ${FITV}${RST}"
+      emit ""
+      for ((i = top; i < top + view; i++)); do
+        (( SEL[i] )) && mark="${GRN}[x]${RST}" || mark="[ ]"
+        padv "${CH_NUM[i]}"; fitv "${CH_SHORT[i]}" $((COLS - 24))
+        if (( i == cur )); then emit " ${REV}>${RST} $mark ${REV}Chapter ${PADV}${RST}  ${DIM}${FITV}${RST}"
+        else emit "   $mark Chapter ${PADV}  ${DIM}${FITV}${RST}"; fi
+      done
+      emit "${DIM}  showing $((top + 1))-$((top + view)) of $TOTAL${RST}"
+      emit "${DIM}up/down move · space tick/untick · a all/none · enter download · q quit${RST}"
+      emit "${YEL}${msg}${RST}"
+      frame_flush
+    fi
     msg=""
     read_key
     case $KEY in
@@ -481,9 +497,11 @@ pick_chapters() {
       $'\e[F'|$'\e[4~'|G) cur=$((TOTAL - 1)) ;;
       ' ') SEL[cur]=$(( 1 - SEL[cur] ))
            (( cur < TOTAL - 1 )) && cur=$((cur + 1)) ;;
-      a|A) if (( cnt == TOTAL )); then for ((i = 0; i < TOTAL; i++)); do SEL[i]=0; done
+      a|A) cnt=0; for ((i = 0; i < TOTAL; i++)); do (( SEL[i] )) && cnt=$((cnt + 1)); done
+           if (( cnt == TOTAL )); then for ((i = 0; i < TOTAL; i++)); do SEL[i]=0; done
            else for ((i = 0; i < TOTAL; i++)); do SEL[i]=1; done; fi ;;
-      '') if (( cnt > 0 )); then break; else msg="Nothing selected - tick at least one chapter."; fi ;;
+      '') cnt=0; for ((i = 0; i < TOTAL; i++)); do (( SEL[i] )) && cnt=$((cnt + 1)); done
+          if (( cnt > 0 )); then break; else msg="Nothing selected - tick at least one chapter."; fi ;;
       q|$'\e') frame_erase; printf '\e[?25h\e[?7h'; exit 0 ;;
     esac
   done
