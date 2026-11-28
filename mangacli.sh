@@ -17,25 +17,23 @@
 #   JOBS         chapters downloaded in parallel    (default: 3)
 #   COMICINFO    0 = don't add ComicInfo.xml to the .cbz files   (default: 1)
 #   META_ARGS    extra flags for manga_metadata.py  e.g. META_ARGS="--min-score 0.6"
-#   KOMGA_DIR    Komga library folder the series folders go into   (default: /mnt/storage/Komga/Manga)
-#   KOMGA_URL    Komga address, e.g. http://192.168.0.231:25600    (unset = no Komga step)
-#   KOMGA_USER / KOMGA_PASS   Komga login (put them in komga.env next to this file, see below)
-#   KOMGA_LIBRARY  library id or name, only if it can't be worked out from KOMGA_DIR
+#   RETRIES      how many times failed chapters are retried, one at a time   (default: 2, 0 = off)
+#   RETRY_WAIT   seconds to wait before each retry round                     (default: 30)
+#   STUMP_DIR    Stump library folder the series folders go into   (default: /mnt/storage/Books)
 #
 # ComicInfo.xml (series name, summary, genres, reading direction) comes from manga_metadata.py:
 # the source site you picked first, then MangaDex. Needs manga_metadata.py next to this file.
 #
-# Komga: when KOMGA_DIR exists, each chapter is moved to  KOMGA_DIR/<series>/Ch.NNN.cbz . If KOMGA_URL
-# is set too, Komga is then told to scan, and the series reading direction is set (long strip = WEBTOON,
-# everything else = RIGHT_TO_LEFT) and locked. Needs komga_sync.py next to this file. Settings can live
-# in komga.env next to this file (chmod 600 it), one per line, single-quoted:
-#     KOMGA_URL='http://192.168.0.231:25600'
-#     KOMGA_USER='user@example.com'
-#     KOMGA_PASS='the password'
-# Permissions: if KOMGA_PERMS_URL is set (komga.env), the komga-perms service on the library host is pinged
-# after the files are moved and before Komga scans, e.g.
-#     KOMGA_PERMS_URL='http://192.168.0.229:8765/fix'
-#     KOMGA_PERMS_TOKEN='token printed by install_komga_perms.sh'
+# Stump: when STUMP_DIR exists, each chapter is moved to  STUMP_DIR/<series>/Ch.NNN.cbz . Stump scans the
+# library folder itself, so it is not told anything. Needs stump_sync.py next to this file. Settings can live
+# in stump.env next to this file (chmod 600 it), one per line:
+#     STUMP_DIR=/mnt/storage/Books
+# Permissions: if STUMP_PERMS_URL is set (stump.env), the stump-perms service on the library host is pinged
+# after the files are moved, so Stump can read them, e.g.
+#     STUMP_PERMS_URL='http://192.168.0.229:8765/fix'
+#     STUMP_PERMS_TOKEN='token printed by install_stump_perms.sh'
+# Discord: set DISCORD_WEBHOOK='https://discord.com/api/webhooks/...' in stump.env to get a notification
+# after new chapters are added (optional: DISCORD_AVATAR_URL).
 
 if (( BASH_VERSINFO[0] < 4 )); then
   echo "mangacli.sh needs bash 4 or newer." >&2
@@ -46,6 +44,10 @@ if [[ ! -t 0 || ! -t 1 ]]; then
   exit 1
 fi
 
+# Everything below is wrapped in one { ... } group so bash reads the WHOLE script before running it.
+# Bash normally reads a script as it goes, so replacing/editing mangacli.sh during a long download
+# makes it resume at a stale offset and die with a random "syntax error near unexpected token".
+{
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR" || exit 1
 
@@ -68,14 +70,19 @@ JOBS="${JOBS:-3}"
 DL_ARGS="${DL_ARGS:-}"
 COMICINFO="${COMICINFO:-1}"
 META_ARGS="${META_ARGS:-}"
+RETRIES="${RETRIES:-2}"          # extra rounds for failed chapters (0 = off)
+RETRY_WAIT="${RETRY_WAIT:-30}"    # seconds to wait before each retry round (sites throttle fast downloads)
 # shellcheck disable=SC1091
-[[ -f komga.env ]] && source komga.env
-KOMGA_DIR="${KOMGA_DIR:-/mnt/storage/Komga/Manga}"
-KOMGA_URL="${KOMGA_URL:-}"
-KOMGA_USER="${KOMGA_USER:-}"
-export KOMGA_PASS="${KOMGA_PASS:-}" KOMGA_LIBRARY="${KOMGA_LIBRARY:-}"
-KOMGA_PERMS_URL="${KOMGA_PERMS_URL:-}"
-export KOMGA_PERMS_TOKEN="${KOMGA_PERMS_TOKEN:-}"
+[[ -f stump.env ]] && source stump.env
+[[ -f komga.env ]] && source komga.env   # old name, still read if present (STUMP_* wins)
+# old KOMGA_* names still work: STUMP_X falls back to KOMGA_X
+for _v in DIR PERMS_URL PERMS_TOKEN; do
+  _old="KOMGA_$_v"; _new="STUMP_$_v"
+  [[ -z ${!_new:-} && -n ${!_old:-} ]] && printf -v "$_new" '%s' "${!_old}"
+done
+STUMP_DIR="${STUMP_DIR:-/mnt/storage/Books}"
+STUMP_PERMS_URL="${STUMP_PERMS_URL:-}"
+export STUMP_PERMS_TOKEN="${STUMP_PERMS_TOKEN:-}"
 
 for f in manga_dl.py manga_search.py; do
   [[ -f $f ]] || { echo "Missing $f next to mangacli.sh" >&2; exit 1; }
@@ -143,13 +150,13 @@ read_key() {
 }
 
 MOVED=0
-pad_num3() {  # 1 -> 001, 143.5 -> 143.5, 7.5 -> 007.5 (Komga file names: Ch.001.cbz)
+pad_num3() {  # 1 -> 001, 143.5 -> 143.5, 7.5 -> 007.5 (Stump file names: Ch.001.cbz)
   local w=${1%%.*} f=""
   [[ $1 == *.* ]] && f=".${1#*.}"
   [[ $w =~ ^[0-9]+$ ]] && printf '%03d%s' "$((10#$w))" "$f" || printf '%s' "$1"
 }
 
-pad_num() {  # 1 -> 001, 12.5 -> 012.5, 131 -> 131 (same as manga_dl.py, 3 digits like the Komga files)
+pad_num() {  # 1 -> 001, 12.5 -> 012.5, 131 -> 131 (same as manga_dl.py, 3 digits like the Stump files)
   pad_num3 "$1"
 }
 
@@ -362,27 +369,25 @@ if [[ $COMICINFO != 0 ]]; then
   fi
 fi
 
-# ---- 4c. Komga destination ---------------------------------------------------
-# Chapters are moved to KOMGA_DIR/<series>/Ch.NNN.cbz as they finish. If KOMGA_DIR isn't there
-# (script running on another machine), they stay in DL_DIR and the Komga step is skipped.
+# ---- 4c. Stump destination ---------------------------------------------------
+# Chapters are moved to STUMP_DIR/<series>/Ch.NNN.cbz as they finish. If STUMP_DIR isn't there
+# (script running on another machine), they stay in DL_DIR and the Stump step is skipped.
 DEST_DIR=""
-KOMGA_DIRECTION=""
 SEEN_STRIP=0; SEEN_PAGED=0     # set from the "format:" line manga_dl.py prints per chapter
-if [[ -d $KOMGA_DIR ]]; then
-  if [[ ! -f komga_sync.py ]]; then
-    echo "${YEL}komga_sync.py not found next to mangacli.sh: files stay in $DL_DIR.${RST}"
+if [[ -d $STUMP_DIR ]]; then
+  if [[ ! -f stump_sync.py ]]; then
+    echo "${YEL}stump_sync.py not found next to mangacli.sh: files stay in $DL_DIR.${RST}"
   else
-    FOLDER="$("$PYTHON" komga_sync.py folder "$KOMGA_DIR" "$SERIES_TITLE" ${META_FILE:+--info "$META_FILE"})"
-    if [[ -n $FOLDER ]] && mkdir -p "$KOMGA_DIR/$FOLDER"; then
-      DEST_DIR="$KOMGA_DIR/$FOLDER"
-      [[ -n $META_FILE ]] && KOMGA_DIRECTION="$("$PYTHON" komga_sync.py direction --info "$META_FILE")"
+    FOLDER="$("$PYTHON" stump_sync.py folder "$STUMP_DIR" "$SERIES_TITLE" ${META_FILE:+--info "$META_FILE"})"
+    if [[ -n $FOLDER ]] && mkdir -p "$STUMP_DIR/$FOLDER"; then
+      DEST_DIR="$STUMP_DIR/$FOLDER"
       echo "${DIM}Chapters will be saved to $DEST_DIR${RST}"
     else
-      echo "${YEL}Couldn't create $KOMGA_DIR/$FOLDER: files stay in $DL_DIR.${RST}"
+      echo "${YEL}Couldn't create $STUMP_DIR/$FOLDER: files stay in $DL_DIR.${RST}"
     fi
   fi
 else
-  echo "${DIM}$KOMGA_DIR not found: files stay in $DL_DIR, no Komga step.${RST}"
+  echo "${DIM}$STUMP_DIR not found: files stay in $DL_DIR, no Stump step.${RST}"
 fi
 
 DL_NUM=(); DL_URL=()
@@ -494,32 +499,45 @@ while (( finished < N )); do
 done
 printf '\e[?25h'
 
+# ---- 5-retry. second chances for failed chapters -----------------------------
+# "No pages found" after a burst of quick downloads is usually the site throttling us. Wait, then retry
+# the failures one at a time. Successful retries are moved into the library like the rest, so the
+# permissions / Stump / Discord steps below see them. RETRIES=0 turns this off.
+for ((round = 1; round <= RETRIES; round++)); do
+  RETRY_IDX=()
+  for ((i = 0; i < N; i++)); do [[ ${ST[i]} == failed ]] && RETRY_IDX+=("$i"); done
+  (( ${#RETRY_IDX[@]} )) || break
+  echo
+  echo "${YEL}${#RETRY_IDX[@]} chapter(s) failed. Retry $round/$RETRIES in ${RETRY_WAIT}s, one at a time...${RST}"
+  sleep "$RETRY_WAIT"
+  for i in "${RETRY_IDX[@]}"; do
+    printf '  Chapter %s ... ' "$(pad_num "${DL_NUM[i]}")"
+    start_job "$i"
+    finish_job "$i"
+    if [[ ${ST[i]} == done ]]; then echo "${GRN}ok${RST}"; else echo "${RED}failed${RST}"; fi
+    sleep 3
+  done
+done
+
 # ---- 5a. fix file permissions on the library host ----------------------------
-# Pings the komga-perms service (komga_perms_server.py on the machine that holds the library) so the new
-# files get the owner/permissions Komga needs. Done before Komga scans. A failure only prints a warning.
-if [[ -n $DEST_DIR && -n $KOMGA_PERMS_URL ]] && (( MOVED > 0 )); then
+# Pings the stump-perms service (stump_perms_server.py on the machine that holds the library) so the new
+# files get the owner/permissions Stump needs. Done A failure only prints a warning.
+if [[ -n $DEST_DIR && -n $STUMP_PERMS_URL ]] && (( MOVED > 0 )); then
   echo
-  "$PYTHON" komga_sync.py perms --url "$KOMGA_PERMS_URL" </dev/null \
-    || echo "${YEL}Permissions step failed: new files may not be readable by Komga yet.${RST}"
+  "$PYTHON" stump_sync.py perms --url "$STUMP_PERMS_URL" </dev/null \
+    || echo "${YEL}Permissions step failed: new files may not be readable by Stump yet.${RST}"
 fi
 
-# reading direction from what was actually downloaded (overrides the genre-based guess)
-if (( SEEN_STRIP )); then
-  KOMGA_DIRECTION=WEBTOON
-elif (( SEEN_PAGED )) && [[ -z $KOMGA_DIRECTION ]]; then
-  KOMGA_DIRECTION=RIGHT_TO_LEFT
-fi
-
-# ---- 5b. tell Komga ----------------------------------------------------------
-# Runs even if some chapters failed, as long as at least one was moved into the library.
-if [[ -n $DEST_DIR && -n $KOMGA_URL ]] && (( MOVED > 0 )); then
-  echo
-  if [[ -z $KOMGA_USER || -z $KOMGA_PASS ]]; then
-    echo "${YEL}KOMGA_URL is set but KOMGA_USER / KOMGA_PASS are not: Komga was not told.${RST}"
-  else
-    "$PYTHON" komga_sync.py sync --url "$KOMGA_URL" --user "$KOMGA_USER" --series-dir "$DEST_DIR" \
-      ${KOMGA_DIRECTION:+--direction "$KOMGA_DIRECTION"} </dev/null \
-      || echo "${YEL}Komga step failed (files are in place; Komga will pick them up on its next scan).${RST}"
+# ---- 5c. Discord notification ------------------------------------------------
+# Posts a "Files updated/added" embed (with cover) when DISCORD_WEBHOOK is set in stump.env.
+if [[ -n $DEST_DIR && -n ${DISCORD_WEBHOOK:-} ]] && (( MOVED > 0 )); then
+  NEW_LABELS=()
+  for ((i = 0; i < N; i++)); do
+    [[ ${ST[i]} == done ]] && NEW_LABELS+=("Ch.$(pad_num3 "${DL_NUM[i]}")")
+  done
+  if (( ${#NEW_LABELS[@]} )); then
+    "$PYTHON" stump_sync.py notify --title "${FOLDER:-$SERIES_TITLE}" --new "${NEW_LABELS[@]}" </dev/null \
+      || echo "${YEL}Discord notification failed.${RST}"
   fi
 fi
 
@@ -533,3 +551,4 @@ if (( ${#FAILED[@]} )); then
   exit 1
 fi
 echo "${GRN}All $N chapter(s) saved to ${DEST_DIR:-$DL_DIR}${RST}"
+}; exit $?   # same line on purpose: bash must not read another line from the file afterwards
