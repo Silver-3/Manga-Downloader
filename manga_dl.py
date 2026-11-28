@@ -148,6 +148,10 @@ _MANGAHERE_PAGED = {
     "count_js": "() => window.imagecount || null",
     "page_url": (r"/\d+\.html$", "/{n}.html"),
 }
+_NATO = {   # manganato.gg / nelomanga.net / vegetamanga.com share one engine (GUESS)
+    "title_strip": [r"\s*[-|–—]\s*(?:Manga\s*Nato|Manga\s*Nelo|Nelo\s*Manga|Vegeta\s*Manga).*$"],
+    "selector": ".container-chapter-reader img",
+}
 SITES = {
     "mangadex.org": {"handler": "mangadex"},
     "mangaplus.shueisha.co.jp": {
@@ -244,6 +248,19 @@ SITES = {
             "count_js": "() => document.querySelectorAll('select.mangaread-page option').length || null",
             "page_url": (r"/\d+\.html$", "/{n}.html"),
         },
+    },
+    # ---- new sites (GUESS: layouts not seen yet)
+    "manganato.gg": _NATO,
+    "nelomanga.net": _NATO,
+    "vegetamanga.com": _NATO,    # nelomanga's chapter links point here
+    "mangapill.com": {
+        "title_strip": [r"(?i)\s*[-|–—]\s*Manga\s*Pill.*$"],
+        "selector": "img.js-page",          # lazy-loaded (data-src)
+    },
+    "drakecomic.net": {
+        "title_strip": [r"(?i)\s*[-|–—]\s*Drake\s*(?:Scans|Comic).*$"],
+        "url_chapter": r"/chapter/(\d+(?:\.\d+)?)",
+        # no selector yet: run --debug and look for the page images' class
     },
     # ---- configured from debug files
     "mangago.me": {
@@ -373,6 +390,13 @@ SITE_INFO = {
                         "example": "https://coffeemanga.net/manga/nazbt5hgqf9mtrv/chapter-1/"},
     "webtoons.com": {"status": "working", "notes": "vertical strip (always Long Strip); chapter number from ?episode_no=",
                      "example": "https://www.webtoons.com/en/action/the-player-purge-when-the-world-becomes-a-game/episode-1/viewer?title_no=11672&episode_no=1"},
+    # ---- new sites (GUESS)
+    "manganato.gg": {"status": "guess", "example": "https://www.manganato.gg/manga/lore-olympus/chapter-280-1"},
+    "nelomanga.net": {"status": "guess", "notes": "same engine as manganato.gg; chapter links go to vegetamanga.com",
+                      "example": "https://www.nelomanga.net/manga/lore-olympus/chapter-280-1"},
+    "mangapill.com": {"status": "guess", "example": "https://mangapill.com/chapters/2-11200000/one-piece-chapter-1200"},
+    "drakecomic.net": {"status": "guess", "notes": "coin-locked chapters can't be downloaded",
+                       "example": "https://drakecomic.net/series/comic/i-shall-seal-the-heavens/chapter/61"},
 }
 
 

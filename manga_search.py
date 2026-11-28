@@ -261,6 +261,22 @@ SEARCH: dict[str, dict] = {
     "weebcentral.com": {"status": "working", "search": ["/search?text={q}"],
                         "chapters_url": (r"^(https?://[^/]+/series/[^/]+)/.*$", r"\1/full-chapter-list")},
     "zazamanga.com": {"status": "working", "host": "www.zazamanga.com", **_MADARA},
+    # ---- new sites (GUESS)
+    "manganato.gg": {"status": "guess", "host": "www.manganato.gg",
+                     "search": ["/search/story/{q}", "/search?q={q}"],
+                     "chapter_selector": ".chapter-list a"},
+    "nelomanga.net": {"status": "guess", "host": "www.nelomanga.net",
+                      "search": ["/search/story/{q}", "/search?q={q}"],
+                      "chapter_selector": ".chapter-list a"},   # rows link to vegetamanga.com
+    "mangapill.com": {"status": "guess", "search": ["/search?q={q}"],
+                      "result_selector": 'a[href^="/manga/"]',
+                      "chapter_selector": '#chapters a[href^="/chapters/"]'},
+    "drakecomic.net": {"status": "guess", "search": ["/series?search={q}"],
+                       "result_skip": r"/series/novel/",
+                       "result_wait": 'a[href*="/series/"]',
+                       "series_wait": 'a[href*="/chapter/"]',
+                       "chapter_selector": 'a[href*="/chapter/"]',
+                       "number_from": "href"},
 }
 DEFAULT_CFG: dict = {"status": "guess"}
 

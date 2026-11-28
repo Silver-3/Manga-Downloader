@@ -295,6 +295,11 @@ META: dict[str, dict] = {
         "genre_selector": "h2.genre",
         "type_url_regex": r"(webtoon)s\.com",
     },
+    # ---- new sites (GUESS)
+    "manganato.gg": {"status": "guess"},
+    "nelomanga.net": {"status": "guess"},
+    "mangapill.com": {"status": "guess"},
+    "drakecomic.net": {"status": "guess"},
 }
 DEFAULT_META: dict = {"status": "guess"}
 
