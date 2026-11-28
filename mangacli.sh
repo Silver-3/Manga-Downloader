@@ -275,10 +275,10 @@ pick_sources() {
     emit ""
     for ((i = 0; i < n; i++)); do
       (( SRC_SEL[i] )) && mark="${GRN}[x]${RST}" || mark="[ ]"
-      line=$(printf '%-24s %6s score %5s chapters  latest %-7s %s' "${SRC_DOM[i]}" \
+      line=$(printf '%-22s %8s score  %4s chapters  latest %-5s  %s' "${SRC_DOM[i]}" \
              "$([[ ${SRC_SCORE[i]} == 0.00 ]] && echo - || echo "${SRC_SCORE[i]}")" "${SRC_CNT[i]}" \
              "$([[ ${SRC_LATEST[i]} == - ]] && echo '?' || pad_num "${SRC_LATEST[i]}")" \
-             "$(fit "${SRC_TITLE[i]}" $((COLS - 82)))")
+             "$(fit "${SRC_TITLE[i]}" $((COLS - 78)))")
       if (( i == cur )); then emit " ${REV}>${RST} $mark ${REV}${line}${RST}"; else emit "   $mark $line"; fi
     done
     emit ""
