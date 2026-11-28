@@ -3,6 +3,7 @@
 #               pick chapters, download to ./downloads (and into the Stump library)
 #
 #   ./mangacli.sh
+#   ./mangacli.sh --sites mangafire,bato1 "solo leveling"    # only search those sites (substring match)
 #
 # Flow: ask for a name -> manga_search.py finds up to 5 sources (best speed score first, see test_sites.py)
 #       -> tick up to 3 sources to download from -> pick the site the series info (ComicInfo.xml) comes from
@@ -179,7 +180,22 @@ pad_num() {  # 1 -> 001, 12.5 -> 012.5, 131 -> 131 (same as manga_dl.py, 3 digit
 }
 
 # ---- 1. ask for the name -----------------------------------------------------
-QUERY="$*"
+# usage: ./mangacli.sh [--sites a,b] [manga name]     (--sites: only search these sites, substring match)
+SITES_ARG=""; _words=()
+while (( $# )); do
+  case $1 in
+    --sites|-s) SITES_ARG="${2:-}"; shift; (( $# )) && shift ;;
+    --sites=*)  SITES_ARG="${1#--sites=}"; shift ;;
+    -h|--help)  echo "usage: ./mangacli.sh [--sites a,b] [manga name]"; exit 0 ;;
+    *)          _words+=("$1"); shift ;;
+  esac
+done
+SITES_ARG="${SITES_ARG// /}"
+QUERY="${_words[*]}"
+if [[ -n $SITES_ARG ]]; then       # only the named sites are searched: look at all of them, show every hit
+  _n=$(awk -F, '{print NF}' <<< "$SITES_ARG")
+  (( _n > FIND_SITES )) && FIND_SITES=$_n
+fi
 if [[ -z $QUERY ]]; then
   read -r -p "${BOLD}Manga name:${RST} " QUERY
 fi
@@ -189,9 +205,15 @@ QUERY="${QUERY#"${QUERY%%[![:space:]]*}"}"; QUERY="${QUERY%"${QUERY##*[![:space:
 # ---- 2. search ---------------------------------------------------------------
 JSON="$(mktemp "${TMPDIR:-/tmp}/mangacli.XXXXXX.json")"
 echo
-echo "${DIM}Searching supported sites (stops after $FIND_SITES sources have it)...${RST}"
+if [[ -n $SITES_ARG ]]; then
+  echo "${DIM}Searching only: $SITES_ARG ...${RST}"
+  _site_flags=(--sites "$SITES_ARG" --stop-after 0)
+else
+  echo "${DIM}Searching supported sites (stops after $FIND_SITES sources have it)...${RST}"
+  _site_flags=(--stop-after "$FIND_SITES")
+fi
 # shellcheck disable=SC2086
-"$PYTHON" manga_search.py "$QUERY" --stop-after "$FIND_SITES" $SEARCH_ARGS --json "$JSON" >/dev/null </dev/null
+"$PYTHON" manga_search.py "$QUERY" "${_site_flags[@]}" $SEARCH_ARGS --json "$JSON" >/dev/null </dev/null
 if [[ ! -s $JSON ]]; then
   echo "${RED}Search failed or found nothing.${RST} Run:  $PYTHON manga_search.py \"$QUERY\"  to see why." >&2
   exit 1
