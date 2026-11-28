@@ -16,6 +16,13 @@ SUBCOMMANDS
     perms     --url URL                        ping the permissions service on the library host (komga_perms_server.py);
                                                the token, if any, is read from KOMGA_PERMS_TOKEN
 
+    notify    --title T --new LABEL [LABEL ...] [--webhook URL] [--name Mangarr] [--no-cover]
+                                               post a "Files updated/added" embed to a Discord webhook, with the
+                                               cover fetched from MangaDex when a title match is found
+
+    Settings are read from the environment, and from komga.env next to this script if it exists
+    (variables already set in the environment win): KOMGA_PASS, KOMGA_LIBRARY, KOMGA_PERMS_TOKEN,
+    DISCORD_WEBHOOK, DISCORD_AVATAR_URL (optional).
     The Komga password is read from the KOMGA_PASS environment variable (never from the command line).
     KOMGA_LIBRARY (library id or name) overrides the automatic library choice.
 
@@ -35,7 +42,23 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import datetime, timezone
 from pathlib import Path
+
+
+def _load_env_file() -> None:
+    f = Path(__file__).with_name("komga.env")
+    if not f.is_file():
+        return
+    for line in f.read_text(encoding="utf-8").splitlines():
+        line = line.strip().removeprefix("export ").strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        os.environ.setdefault(k.strip(), v.strip().strip("'\""))
+
+
+_load_env_file()
 
 LONG_STRIP_GENRES = {"long strip", "webtoon"}      # same meaning as manga_dl.py
 DIRECTIONS = {"WEBTOON", "RIGHT_TO_LEFT", "LEFT_TO_RIGHT", "VERTICAL"}
@@ -109,6 +132,14 @@ def cmd_sync(a) -> int:
             lib = next((l for l in libs if want in (l["id"], l["name"])), None)
         else:
             cands = [l for l in libs if _under(series_dir, l.get("root", ""))]
+            if not cands:
+                # Komga sees the library at another path (Docker / LXC mount, e.g. /data/Manga vs
+                # /mnt/storage/Komga/Manga): match the library whose folder name equals the folder that
+                # holds the series folders here ("Manga")
+                parent = os.path.basename(os.path.dirname(series_dir))
+                cands = [l for l in libs if os.path.basename((l.get("root") or "").rstrip("/")) == parent]
+                if len(cands) != 1:
+                    cands = []
             lib = max(cands, key=lambda l: len(l["root"])) if cands else (libs[0] if len(libs) == 1 else None)
         if lib is None:
             print("Komga: couldn't tell which library holds this folder. Libraries: "
@@ -183,6 +214,75 @@ def cmd_perms(a) -> int:
     return 1
 
 
+def _norm(s: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "", (s or "").lower())
+
+
+def mangadex_cover(title: str) -> str:
+    """Cover URL of the best MangaDex match for TITLE, or '' if nothing matches."""
+    qs = [("title", title), ("limit", "5"), ("includes[]", "cover_art")]
+    qs += [("contentRating[]", r) for r in ("safe", "suggestive", "erotica", "pornographic")]
+    req = urllib.request.Request("https://api.mangadex.org/manga?" + urllib.parse.urlencode(qs),
+                                 headers={"User-Agent": "Mangarr/1.0"})
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        results = json.loads(resp.read()).get("data", [])
+    want = _norm(title)
+
+    def names(m):
+        at = m["attributes"]
+        out = list((at.get("title") or {}).values())
+        for alt in at.get("altTitles") or []:
+            out += list(alt.values())
+        return {_norm(n) for n in out if n}
+
+    best = next((m for m in results if want in names(m)), None)
+    if best is None:   # looser: one name contains the other
+        best = next((m for m in results
+                     if any(len(n) >= 8 and (n in want or want in n) for n in names(m))), None)
+    if best is None:
+        return ""
+    for rel in best.get("relationships", []):
+        if rel.get("type") == "cover_art" and rel.get("attributes", {}).get("fileName"):
+            return f"https://uploads.mangadex.org/covers/{best['id']}/{rel['attributes']['fileName']}.256.jpg"
+    return ""
+
+
+def cmd_notify(a) -> int:
+    hook = a.webhook or os.environ.get("DISCORD_WEBHOOK", "")
+    if not hook:
+        print("Discord: no webhook (set DISCORD_WEBHOOK in komga.env or pass --webhook)", file=sys.stderr)
+        return 1
+    items = a.new[:25]
+    lines = [f"• 🆕 `{i}`" for i in items]
+    if len(a.new) > len(items):
+        lines.append(f"…and {len(a.new) - len(items)} more")
+    embed = {"title": a.title, "color": 0x3BA55D,
+             "fields": [{"name": "Files updated/added", "value": "\n".join(lines)[:1024]}],
+             "timestamp": datetime.now(timezone.utc).isoformat()}
+    if not a.no_cover:
+        try:
+            cover = mangadex_cover(a.title)
+            if cover:
+                embed["thumbnail"] = {"url": cover}
+        except Exception as e:
+            print(f"Discord: cover lookup failed ({type(e).__name__}: {e})", file=sys.stderr)
+    payload = {"username": a.name, "embeds": [embed]}
+    if os.environ.get("DISCORD_AVATAR_URL"):
+        payload["avatar_url"] = os.environ["DISCORD_AVATAR_URL"]
+    req = urllib.request.Request(hook, method="POST", data=json.dumps(payload).encode(),
+                                 headers={"Content-Type": "application/json",
+                                          "User-Agent": "Mangarr/1.0"})   # default Python UA gets 403'd
+    try:
+        urllib.request.urlopen(req, timeout=20).read()
+        print(f"Discord: notified ({len(a.new)} new)")
+        return 0
+    except urllib.error.HTTPError as e:
+        print(f"Discord: HTTP {e.code} {e.read()[:200].decode(errors='replace')}", file=sys.stderr)
+    except Exception as e:
+        print(f"Discord: {type(e).__name__}: {e}", file=sys.stderr)
+    return 1
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="Komga helper for mangacli.sh")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -205,6 +305,13 @@ def main() -> None:
     p.add_argument("--url", required=True)
     p.add_argument("--timeout", type=int, default=120)
     p.set_defaults(fn=cmd_perms)
+    p = sub.add_parser("notify")
+    p.add_argument("--title", required=True)
+    p.add_argument("--new", nargs="+", required=True, help="labels, e.g. Ch.058 Ch.059 or Vol.01")
+    p.add_argument("--webhook", default="")
+    p.add_argument("--name", default="Mangarr")
+    p.add_argument("--no-cover", action="store_true")
+    p.set_defaults(fn=cmd_notify)
     a = ap.parse_args()
     sys.exit(a.fn(a))
 
