@@ -26,11 +26,15 @@ OPTIONS
     --debug            print progress and write debug/debug_<domain>.txt / .png / .html
                        (send the .txt when a site misbehaves; it is small and has
                        everything needed to write a site config)
-    --headed           show the browser window (also needed to click a Cloudflare check)
-    --profile DIR      keep cookies in DIR between runs, so a Cloudflare check you
-                       solved once by hand is reused:
-                           python manga_dl.py URL --headed --profile cf_profile
-                           python manga_dl.py URL --profile cf_profile
+    --headed           show the browser window (Cloudflare checks are clicked automatically either way)
+
+CLOUDFLARE
+    Sites flagged "system_chrome" run in your real Chrome/Chromium, taken from the profile pool in
+    cf_pool.py (profiles/profile1 ... profile5 next to this script). Parallel downloads (mangacli.sh,
+    test_sites.py) each get a free profile; when all are busy a download opens a new tab in an
+    already-open one, or waits. The check itself is passed by wait_for_cloudflare() clicking the
+    Turnstile box automatically; nothing has to be solved by hand or kept between runs.
+    (The old --profile DIR flag is still accepted but does nothing.)
 
 OUTPUT
     "Chapter 000.0.cbz": chapter number zero-padded to CHAPTER_DIGITS, decimal part only when there
@@ -48,12 +52,12 @@ SUPPORTED SITES
     "download" is this script's status for the site (set in SITE_INFO below); "search" is
     manga_search.py's status for it (set in SEARCH there), so each is tuned separately.
     Status: working (confirmed), configured (built from a debug file, not re-run yet),
-    guess (layout never seen; generic logic), blocked (Cloudflare; needs --profile).
+    guess (layout never seen; generic logic), blocked (a Cloudflare check the auto-click can't pass).
     Unlisted sites go through the generic logic and often work.
 
 USING IT FROM OTHER SCRIPTS
     from manga_dl import download_chapter, is_supported, supported_sites, site_status
-    cbz = download_chapter(url, out_dir="library", debug=False, profile=None)   # -> Path
+    cbz = download_chapter(url, out_dir="library", debug=False)   # -> Path
     is_supported(url)       # True if the domain has a config
     site_status(url)        # download status: "working" / "configured" / "guess" / "blocked" / "generic"
     site_status(url, "search")   # the same for manga_search.py
@@ -79,7 +83,7 @@ ADDING A SITE
     3. Add an entry in SITE_INFO (status + example URL) so it shows up in --sites.
 
 KNOWN LIMITS
-    Cloudflare checks may need --headed --profile once. Locked/paid chapters that the
+    Locked/paid chapters that the
     site itself won't show you can't be downloaded. Sites change; if one breaks, re-run
     with --debug.
 """
@@ -88,7 +92,6 @@ from __future__ import annotations
 import argparse
 import base64
 import json
-import os
 import re
 import statistics
 import struct
@@ -102,6 +105,8 @@ from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 from playwright.sync_api import sync_playwright
+
+import cf_pool                       # shared pool of system-Chrome profiles (profiles/ folder)
 
 from site_scores import site_score   # speed scores written by test_sites.py (0 = not tested)
 
@@ -118,8 +123,7 @@ SETTLE_PASSES = 4       # stop after this many bottom-of-page checks with nothin
 MAX_SECONDS = 300       # hard cap on the scroll phase
 CHAPTER_DIGITS = 3      # zero-pad chapter number to this many digits (1 -> 001)
 VOLUME_DIGITS = 2       # zero-pad volume number to this many digits (3 -> 03)
-CF_WAIT_HEADLESS = 30   # seconds to wait for a Cloudflare check to clear on its own
-CF_WAIT_HEADED = 180    # ...and when a window is open for you to click it
+CF_WAIT = 45            # seconds to keep auto-clicking a Cloudflare check before giving up
 UA = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
@@ -154,10 +158,8 @@ _NATO = {   # manganato.gg / nelomanga.net / vegetamanga.com share one engine (G
     "title_strip": [r"\s*[-|–—]\s*(?:Manga\s*Nato|Manga\s*Nelo|Nelo\s*Manga|Vegeta\s*Manga).*$"],
     "selector": ".container-chapter-reader img",
     # Cloudflare keeps re-challenging Playwright's own Chromium (endless loop), so these sites run in
-    # the system Chrome, started here with a remote-debugging port. Same profile dir as
-    # manga_search.py / manga_metadata.py, so one solved check covers all three scripts.
+    # the system Chrome, taken from the profile pool (cf_pool.py) and passed by the auto-click.
     "system_chrome": True,
-    "chrome_profile": "~/cf_chrome",
 }
 SITES = {
     "mangadex.org": {"handler": "mangadex"},
@@ -210,7 +212,7 @@ SITES = {
         "selector": "img.rpage-page__img",
     },
     "toonkotsu.com": {
-        # Configured from a debug file. Cloudflare: run once with --headed --profile cf_profile.
+        # Configured from a debug file. Cloudflare: runs in the system Chrome (profile pool); the check is auto-clicked.
         # Paged reader (div.reader-paged): only ~3 pages exist in the DOM at a time, as blob: images
         # (alt="Page N"), so scrolling finds nothing; ArrowRight flips a page. The pill "1 / 13"
         # gives the real page count and position (NOT "Ch. 1.1 / 29", which is the chapter count).
@@ -222,7 +224,7 @@ SITES = {
         "expected_js": "() => { const m = ((document.querySelector('.reader-pill strong') || {}).textContent"
                        " || '').match(/\\/\\s*(\\d+)/); return m ? +m[1] : null; }",
         "next_key": "ArrowRight",        # data-direction="ltr" in the debug file; use ArrowLeft if rtl
-        "default_profile": "cf_profile", # reuse the solved Cloudflare session without --profile
+        "system_chrome": True,
     },
     "zazamanga.com": {
         "selector": "img.wp-manga-chapter-img",   # includes the thin sliced pages
@@ -262,14 +264,13 @@ SITES = {
     "vegetamanga.com": _NATO,    # nelomanga's chapter links point here
     "kagane.moe": {
         # Configured from a debug file. Cloudflare loops on Playwright's Chromium, so run in the system
-        # Chrome (profile ~/cf_chrome, shared with search/metadata). First time: add --headed and tick the box.
+        # Chrome (profile pool, cf_pool.py); the check is auto-clicked.
         # Scroll reader: one div[data-page=N] per page (77 for a 77-page chapter), virtualized (only pages near
         # the viewport are rendered). Each page has a hidden blob: <img alt="Page N"> plus a <canvas> that
         # shows the page, so the canvases are the pages. Selecting only those keeps out the hidden blob
         # <img>s, the series cover (/api/v2/image/...) and the comment avatars the generic filter let in.
         "title_strip": [r"(?i)\s*[-|–—·]\s*Kagane.*$"],
         "system_chrome": True,
-        "chrome_profile": "~/cf_chrome",
         "selector": 'div[data-page] div[role="img"] canvas',   # the role=img div is mounted once the page is decoded
         "num_parent": "div[data-page]",   # canvases carry no number themselves
         "expected_js": "() => document.querySelectorAll('div[data-page]').length || null",
@@ -386,7 +387,7 @@ def apply_site_query(url: str, cfg: dict) -> str:
 #   working    : confirmed by a real run
 #   configured : built from that site's debug file, not re-run yet
 #   guess      : layout never seen; generic logic + best guesses
-#   blocked    : Cloudflare stops headless browsers; use --headed --profile once
+#   blocked    : a Cloudflare check the auto-click can't pass
 SITE_INFO = {
     "mangadex.org": {"status": "working", "notes": "official API, no browser",
                      "example": "https://mangadex.org/chapter/ae0267af-0785-466b-bb80-fddf2b44abec"},
@@ -412,7 +413,7 @@ SITE_INFO = {
     "zazamanga.com": {"status": "working",
                       "example": "https://www.zazamanga.com/manga/after-ten-millennia-in-hell/chapter-1"},
     "toonkotsu.com": {"status": "working",
-                      "notes": "Cloudflare; uses cf_profile by default (first time: add --headed to solve the check). Paged reader: pages flipped with ArrowRight",
+                      "notes": "Cloudflare; runs in the system Chrome (profile pool), check auto-clicked. Paged reader: pages flipped with ArrowRight",
                       "example": "https://toonkotsu.com/title/fbyayo-tensei-shitara-sainou-ga-atta-ken-isekai-itte-mo-doryoku-suru/1842221-chapter-1-1/1"},
     "mangaball.com": {"status": "working",
                       "example": "https://mangaball.com/chapter-detail/6b09110ece5f5d78ec6d36cc"},
@@ -433,12 +434,12 @@ SITE_INFO = {
     "webtoons.com": {"status": "working", "notes": "vertical strip (always Long Strip); chapter number from ?episode_no=",
                      "example": "https://www.webtoons.com/en/action/the-player-purge-when-the-world-becomes-a-game/episode-1/viewer?title_no=11672&episode_no=1"},
     # ---- new sites (GUESS)
-    "manganato.gg": {"status": "working", "notes": "Cloudflare; runs in the system Chrome (profile ~/cf_chrome, shared with search/metadata); first time add --headed", "example": "https://www.manganato.gg/manga/lore-olympus/chapter-280-1"},
-    "nelomanga.net": {"status": "working", "notes": "same engine as manganato.gg; chapter links go to vegetamanga.com; runs in the system Chrome (~/cf_chrome)",
+    "manganato.gg": {"status": "working", "notes": "Cloudflare; runs in the system Chrome (profile pool), check auto-clicked", "example": "https://www.manganato.gg/manga/lore-olympus/chapter-280-1"},
+    "nelomanga.net": {"status": "working", "notes": "same engine as manganato.gg; chapter links go to vegetamanga.com; runs in the system Chrome (profile pool)",
                       "example": "https://www.nelomanga.net/manga/lore-olympus/chapter-280-1"},
-    "vegetamanga.com": {"status": "working", "notes": "same engine as manganato.gg; runs in the system Chrome (profile ~/cf_chrome, shared with search/metadata); first time add --headed",
+    "vegetamanga.com": {"status": "working", "notes": "same engine as manganato.gg; runs in the system Chrome (profile pool), check auto-clicked",
                         "example": "https://www.vegetamanga.com/manga/infinite-decryption-the-strongest-level-0/chapter-69"},
-    "kagane.moe": {"status": "working", "notes": "Cloudflare; runs in the system Chrome (profile ~/cf_chrome, shared with search/metadata); first time add --headed; pages are canvases in a virtualized scroll reader",
+    "kagane.moe": {"status": "working", "notes": "Cloudflare; runs in the system Chrome (profile pool), check auto-clicked; pages are canvases in a virtualized scroll reader",
                    "example": "https://kagane.moe/series/overgeared-01a05dbc-ae30-7307-84ec-2cbc752e8ce1/reader/chapter-1-01a05ec4-67a8-70d5-ad63-35261ce06652"},
     "mangapill.com": {"status": "working", "example": "https://mangapill.com/chapters/2-11200000/one-piece-chapter-1200"},
     "mangatoon.mobi": {"status": "working", "notes": "vertical strip; failed images are re-fetched from the CDN hosts; locked (coin) episodes can't be downloaded; chapter number from the page title",
@@ -518,10 +519,12 @@ def write_sites_file(path: str | Path = "supported_sites.json") -> Path:
                    "working": "confirmed by a real run",
                    "configured": "built from a debug file, not re-run yet",
                    "guess": "layout never seen; generic logic + guesses",
-                   "blocked": "Cloudflare; needs --headed --profile once",
+                   "blocked": "Cloudflare check the auto-click can't pass",
                    "generic": "(not listed) unlisted sites use the generic logic",
                    "unknown": "(search/metadata only) that script could not be loaded"},
-               "sites": supported_sites()}
+               # speed scores live only in site_scores.json (test_sites.py); keep them out of this file
+               "sites": sorted(({k: v for k, v in r.items() if k != "score"} for r in supported_sites()),
+                               key=lambda r: r["domain"])}
     path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     return path
 
@@ -1151,6 +1154,7 @@ def _cf_click_box(page) -> bool:
             continue
         x, y = box["x"] + min(30.0, box["width"] / 4), box["y"] + box["height"] / 2
         try:
+            page.bring_to_front()                          # tabs share one Chrome: this one must be in front
             page.mouse.move(x - 80, y + 25, steps=8)      # approach like a hand would
             page.mouse.move(x, y, steps=12)
             page.wait_for_timeout(300)
@@ -1161,131 +1165,49 @@ def _cf_click_box(page) -> bool:
     return False
 
 
-def wait_for_cloudflare(page, headed: bool) -> None:
-    """Wait out a Cloudflare 'Just a moment...' check, clicking its checkbox ourselves;
-    raise with advice if it won't clear. Headed runs can still be ticked by hand meanwhile."""
+def wait_for_cloudflare(page, headed: bool = False) -> None:
+    """Wait out a Cloudflare 'Just a moment...' check by clicking its checkbox ourselves, again every
+    few seconds (the widget can appear late). Raises if it still won't clear after CF_WAIT seconds.
+    `headed` is only kept so old callers still work."""
     if not _cf_blocked(page):
         return
-    limit = CF_WAIT_HEADED if headed else CF_WAIT_HEADLESS
-    print("Cloudflare check: clicking the box automatically"
-          + (" (tick it yourself in the window if that doesn't clear it)..." if headed else "..."),
-          file=sys.stderr)
+    print("Cloudflare check: clicking the box automatically...", file=sys.stderr)
     t0 = time.time()
     clicks, last = 0, -99.0
-    while _cf_blocked(page) and time.time() - t0 < limit:
+    while _cf_blocked(page) and time.time() - t0 < CF_WAIT:
         now = time.time() - t0
-        if clicks < 5 and now - last >= 8:        # retry every 8 s; the widget may appear late
+        if clicks < 6 and now - last >= 6:
             if _cf_click_box(page):
                 clicks += 1
                 last = now
         page.wait_for_timeout(1000)
     if _cf_blocked(page):
         raise RuntimeError(
-            "Blocked by a Cloudflare check that automation can't pass"
-            + (f" (clicked the box {clicks}x)" if clicks else " (no checkbox appeared)") + ".\n"
-            "Solve it once by hand:\n"
-            "  python manga_dl.py <url> --headed --profile cf_profile\n"
-            "then later runs reuse the cleared session.")
+            "Blocked by a Cloudflare check the auto-click could not pass"
+            + (f" (clicked the box {clicks}x)" if clicks else " (no checkbox appeared)")
+            + ". Run it again; add --headed to watch what the browser shows.")
     page.wait_for_timeout(1500)   # let the real page settle after the redirect
-
-
-# ---- system Chrome (for sites where Cloudflare rejects Playwright's Chromium) -----------------
-def _find_browser(path: str | None = None) -> str | None:
-    import shutil
-    for c in ([path] if path else []) + ["chromium", "google-chrome-stable", "google-chrome",
-                                        "chrome", "brave", "brave-browser", "chromium-browser"]:
-        if c and (shutil.which(c) or Path(c).is_file()):
-            return shutil.which(c) or c
-    return None
-
-
-def launch_system_chrome(profile: str | Path, headed: bool):
-    """Start the system Chrome/Chromium with its own profile dir and a debugging port. Returns
-    (handle, cdp_url); handle.quit(browser) closes it gracefully so the profile keeps its cookies.
-    Headless runs use Xvfb when installed (Cloudflare rejects real headless Chrome)."""
-    import atexit
-    import shutil
-    import socket
-    import subprocess
-    exe = _find_browser(os.environ.get("MANGA_BROWSER"))
-    if not exe:
-        raise RuntimeError("no chromium/chrome/brave found on PATH (set MANGA_BROWSER=/path/to/it)")
-    with socket.socket() as so:
-        so.bind(("127.0.0.1", 0))
-        port = so.getsockname()[1]
-    prof = Path(profile).expanduser().resolve()
-    prof.mkdir(parents=True, exist_ok=True)
-    cmd = [exe, f"--remote-debugging-port={port}", f"--user-data-dir={prof}",
-           "--no-first-run", "--no-default-browser-check", "--disable-background-networking"]
-    cmd += os.environ.get("MANGA_BROWSER_ARGS", "").split()      # e.g. --no-sandbox inside a container
-    env, extra = None, []
-    if not headed:
-        xvfb = shutil.which("Xvfb")
-        if xvfb:
-            xp = subprocess.Popen([xvfb, "-displayfd", "1", "-screen", "0", "1280x2000x24", "-nolisten", "tcp"],
-                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-            num = (xp.stdout.readline() or "").strip()
-            if num.isdigit():
-                extra.append(xp)
-                env = {k: v for k, v in os.environ.items() if k != "WAYLAND_DISPLAY"}
-                env["DISPLAY"] = f":{num}"
-                cmd += ["--ozone-platform=x11", "--window-size=1280,2000", "--window-position=0,0"]
-            else:
-                xp.terminate()
-        if env is None:
-            print("      (no Xvfb found: using headless, which Cloudflare often rejects. "
-                  "Arch: sudo pacman -S xorg-server-xvfb; or add --headed)", file=sys.stderr)
-            cmd += ["--headless=new", "--window-size=1280,2000",
-                    "--user-agent=" + UA.replace("HeadlessChrome", "Chrome")]
-    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
-    extra.append(proc)
-
-    class _Handle:
-        def terminate(self):
-            for q in reversed(extra):
-                try:
-                    q.terminate()
-                except Exception:
-                    pass
-
-        def quit(self, browser=None, secs: float = 10):
-            try:
-                if browser is not None:
-                    browser.new_browser_cdp_session().send("Browser.close")
-            except Exception:
-                pass
-            try:
-                proc.wait(timeout=secs)
-            except Exception:
-                pass
-            self.terminate()
-
-    h = _Handle()
-    atexit.register(h.terminate)          # never leave a browser running after an error
-    url = f"http://127.0.0.1:{port}"
-    for _ in range(80):
-        try:
-            urllib.request.urlopen(url + "/json/version", timeout=1).read()
-            return h, url
-        except Exception:
-            if proc.poll() is not None:
-                h.terminate()
-                raise RuntimeError(f"{exe} exited at once (is another copy using {prof}? "
-                                   f"close it, or search/metadata still running)")
-            time.sleep(0.25)
-    h.terminate()
-    raise RuntimeError("browser did not open its debugging port")
 
 
 # ---- main download ----------------------------------------------------------
 def download_chapter(url: str, out_dir: str | Path = ".", headed: bool = False,
-                     debug: bool = False, profile: str | Path | None = None) -> Path:
+                     debug: bool = False, profile=None) -> Path:
+    """Download one chapter to out_dir as a .cbz and return its path. (`profile` is ignored: it is
+    only still accepted so old callers keep working; browser profiles now come from cf_pool.)"""
+    holder: dict = {}
+    try:
+        return _download_chapter(url, out_dir, headed, debug, holder)
+    finally:
+        lease = holder.pop("lease", None)      # an error left the browser slot taken: give it back
+        if lease:
+            lease.release()
+
+
+def _download_chapter(url: str, out_dir, headed: bool, debug: bool, holder: dict) -> Path:
     url = url.strip().strip("'\"")          # tolerate quotes that slipped through the shell
     cfg = site_config(url)
     if cfg.get("handler"):                 # API-based site: no browser needed
         return HANDLERS[cfg["handler"]](url, out_dir, debug=debug)
-    if not profile and cfg.get("default_profile"):   # per-site default (e.g. Cloudflare session)
-        profile = cfg["default_profile"]
     url = apply_site_query(url, cfg)
     selector = cfg.get("selector")  # optional CSS selector limiting which images count
     min_side = 0 if selector else MIN_SIDE
@@ -1301,34 +1223,29 @@ def download_chapter(url: str, out_dir: str | Path = ".", headed: bool = False,
     net_images: dict[str, tuple[str, bytes]] = {}  # fallback: sniffed responses
 
     with sync_playwright() as pw:
-        grp = None
+        lease = None
         if cfg.get("system_chrome"):          # Cloudflare loops on Playwright's Chromium: use the system Chrome
-            try:
-                grp, cdp = launch_system_chrome(profile or cfg.get("chrome_profile", "~/cf_chrome"), headed)
-                browser = pw.chromium.connect_over_cdp(cdp)
+            try:                              # from the profile pool; our own tab in a shared or fresh browser
+                lease = cf_pool.acquire(headed)
+                holder["lease"] = lease
+                browser = pw.chromium.connect_over_cdp(lease.cdp)
                 ctx = browser.contexts[0] if browser.contexts else browser.new_context()
-                page = ctx.pages[0] if ctx.pages else ctx.new_page()
+                page = ctx.new_page()
                 if not headed:
                     page.set_viewport_size(VIEWPORT)      # tall viewport: scrolling readers load more per step
             except Exception as e:
                 print(f"      (system Chrome not used: {e}; falling back to Playwright's Chromium)", file=sys.stderr)
-                if grp:
-                    grp.terminate()
-                grp = None
-                profile = profile or "cf_profile"
-        if grp:
+                if lease:
+                    lease.release()
+                lease = None
+                holder.pop("lease", None)
+        if lease:
             pass
-        elif profile:   # persistent profile keeps cookies (e.g. a solved Cloudflare check)
-            ctx = pw.chromium.launch_persistent_context(
-                str(profile), headless=not headed, user_agent=UA, viewport=VIEWPORT,
-                args=BROWSER_ARGS)
-            browser = None
-            page = ctx.pages[0] if ctx.pages else ctx.new_page()
         else:
             browser = pw.chromium.launch(headless=not headed, args=BROWSER_ARGS)
             ctx = browser.new_context(user_agent=UA, viewport=VIEWPORT)
             page = ctx.new_page()
-        if not grp:                           # real Chrome has no webdriver flag to hide
+        if not lease:                         # real Chrome has no webdriver flag to hide
             ctx.add_init_script(HIDE_WEBDRIVER)
 
         def on_response(resp):
@@ -1546,16 +1463,19 @@ def download_chapter(url: str, out_dir: str | Path = ".", headed: bool = False,
             ]
             (DEBUG_DIR / f"debug_{tag}.txt").write_text("\n".join(lines), encoding="utf-8")
             print(f"debug files: {DEBUG_DIR}/debug_{tag}.txt / .png / .html", file=sys.stderr)
-        if grp:
-            grp.quit(browser)             # graceful: the profile keeps the Cloudflare cookie
+        if lease:
             try:
-                browser.close()
+                page.close()              # our tab only: other downloads may be using this Chrome
             except Exception:
                 pass
-        elif browser:
-            browser.close()
+            lease.release(browser)        # the last one out closes the Chrome
+            holder.pop("lease", None)
+            try:
+                browser.close()           # just disconnects
+            except Exception:
+                pass
         else:
-            ctx.close()
+            browser.close()
 
     items = list(pages.values())
     if len(items) > 1:      # identical pictures under two page numbers usually mean a wrongly matched page
@@ -1597,9 +1517,8 @@ def main() -> None:
     ap.add_argument("-l", "--list", help="text file with one URL per line ('#' = comment)")
     ap.add_argument("-o", "--out", default=".", help="output directory")
     ap.add_argument("--headed", action="store_true",
-                    help="show the browser window (needed to solve a Cloudflare check by hand)")
-    ap.add_argument("--profile", metavar="DIR",
-                    help="keep browser cookies in DIR between runs (reuses a solved Cloudflare check)")
+                    help="show the browser window")
+    ap.add_argument("--profile", metavar="DIR", help=argparse.SUPPRESS)   # old flag: accepted, ignored
     ap.add_argument("--debug", action="store_true",
                     help="print progress; write debug/debug_<domain>.txt/.png/.html per site")
     ap.add_argument("--series-info", metavar="FILE",
@@ -1649,8 +1568,7 @@ def main() -> None:
         if len(urls) > 1:
             print(f"\n[{n}/{len(urls)}] {url}", file=sys.stderr)
         try:
-            cbz = download_chapter(url, args.out, headed=args.headed, debug=args.debug,
-                                   profile=args.profile)
+            cbz = download_chapter(url, args.out, headed=args.headed, debug=args.debug)
             strip = False
             try:
                 strip, med, n_pages = cbz_page_shape(cbz)

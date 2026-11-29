@@ -31,8 +31,9 @@ OPTIONS
     --comicinfo [FILE]  also write the merged info as a ComicInfo.xml (default ./ComicInfo.xml)
     --min-score X       how close a result title must be to the name, 0-1 (default 0.75; stricter
                         than manga_search.py because a wrong series would put wrong info in your files)
-    --headed / --profile DIR / --chrome / --cdp URL / --launch / --no-launch / --browser-path
-                        same as manga_search.py
+    --headed / --chrome / --cdp URL / --browser-path
+                        same as manga_search.py (Cloudflare sites use the profile pool, cf_pool.py;
+                        --profile / --launch / --no-launch are still accepted but do nothing)
     --debug             write debug/debug_meta_<domain>.txt (+ .png/.html of the series page)
 
 WHICH SEARCH RESULT
@@ -94,6 +95,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
 import time
@@ -954,9 +956,9 @@ def _ordered_domains(names: str | None, include_mirrors: bool) -> list[str]:
 
 def fetch_all(query: str, sites: list[str] | None = None, urls: list[str] | None = None, *,
               stop_after: int | None = None, min_score: float = MIN_SCORE, headed: bool = False,
-              debug: bool = False, profile: str | None = None, chrome: bool = False,
-              cdp: str | None = None, launch: bool = False, browser_path: str | None = None,
-              no_launch: bool = False, include_mirrors: bool = False) -> list[Meta]:
+              debug: bool = False, chrome: bool = False,
+              cdp: str | None = None, browser_path: str | None = None,
+              include_mirrors: bool = False, **_legacy) -> list[Meta]:
     """One Meta per site tried (named in `sites`, default every site), then one per URL in `urls`.
     Stops early once `stop_after` of them have usable info (default: 1 without `sites`, else all)."""
     jobs: list[tuple[str, str | None]] = []            # (domain, series url or None)
@@ -971,26 +973,24 @@ def fetch_all(query: str, sites: list[str] | None = None, urls: list[str] | None
     if stop_after is None:
         stop_after = 0 if (sites or urls) else 1
 
-    args = argparse.Namespace(headed=headed, debug=debug, profile=profile, min_score=min_score,
+    if browser_path:
+        os.environ["MANGA_BROWSER"] = browser_path
+    args = argparse.Namespace(headed=headed, debug=debug, min_score=min_score,
                          max_results=1, series_per_site=0, links=False, chrome=chrome, cdp=cdp,
-                         launch=launch, browser_path=browser_path, no_launch=no_launch,
-                         site_timeout=240)
+                         browser_path=browser_path, site_timeout=240)
     results: list[Meta] = []
-    state = {"pw": None, "browser": None, "ctx": None, "proc": None}
+    state = {"pw": None, "browser": None, "ctx": None}
 
     def need_browser(domain: str) -> bool:
         return not meta_cfg(domain).get("handler")
 
     def ensure_browser(domain: str):
-        """Start playwright (once) and the shared browser, unless this site launches its own."""
+        """Start playwright (once) and the shared browser, unless this site takes a pooled Chrome."""
         from playwright.sync_api import sync_playwright
-        from manga_search import launch_for_cdp, open_browser, site_cfg
+        from manga_search import open_browser, site_cfg
         if state["pw"] is None:
             state["pw"] = sync_playwright().start()
-            if launch and not cdp:
-                state["proc"], args.cdp = launch_for_cdp(args)
-        explicit = bool(args.cdp or args.launch or args.no_launch)
-        if state["ctx"] is None and (explicit or not site_cfg(domain).get("launch")):
+        if state["ctx"] is None and (bool(args.cdp) or not site_cfg(domain).get("launch")):
             state["browser"], state["ctx"] = open_browser(state["pw"], args)
 
     try:
@@ -1039,8 +1039,6 @@ def fetch_all(query: str, sites: list[str] | None = None, urls: list[str] | None
                 state["pw"].stop()
             except Exception:
                 pass
-        if state["proc"]:
-            state["proc"].terminate()
     return results
 
 
@@ -1087,11 +1085,11 @@ def main() -> None:
     ap.add_argument("--min-score", type=float, default=MIN_SCORE)
     ap.add_argument("--include-mirrors", action="store_true")
     ap.add_argument("--headed", action="store_true")
-    ap.add_argument("--profile", metavar="DIR")
+    ap.add_argument("--profile", metavar="DIR", help=argparse.SUPPRESS)       # old flag: accepted, ignored
     ap.add_argument("--chrome", action="store_true")
     ap.add_argument("--cdp", metavar="URL")
-    ap.add_argument("--launch", action="store_true")
-    ap.add_argument("--no-launch", action="store_true")
+    ap.add_argument("--launch", action="store_true", help=argparse.SUPPRESS)      # old flag: accepted, ignored
+    ap.add_argument("--no-launch", action="store_true", help=argparse.SUPPRESS)   # old flag: accepted, ignored
     ap.add_argument("--browser-path", metavar="EXE")
     ap.add_argument("--debug", action="store_true")
     args = ap.parse_args()
@@ -1118,9 +1116,9 @@ def main() -> None:
         sites = doms
 
     metas = fetch_all(query, sites, args.url, stop_after=args.stop_after, min_score=args.min_score,
-                      headed=args.headed, debug=args.debug, profile=args.profile, chrome=args.chrome,
-                      cdp=args.cdp, launch=args.launch, browser_path=args.browser_path,
-                      no_launch=args.no_launch, include_mirrors=args.include_mirrors)
+                      headed=args.headed, debug=args.debug, chrome=args.chrome,
+                      cdp=args.cdp, browser_path=args.browser_path,
+                      include_mirrors=args.include_mirrors)
 
     shown = [m for m in metas if m.name and not m.error]
     for n, m in enumerate(shown):

@@ -5,8 +5,8 @@ test_sites.py - benchmark every supported site and give it a speed score
 For each site (ONE SITE AT A TIME):
   1. search it for a test series (manga_search.py logic) and take the same first N chapters
      (default 10: chapters 1-10, so every site downloads comparable work)
-  2. download them with manga_dl.py, 3 at a time (sites that need a shared browser profile,
-     e.g. toonkotsu.com, run 1 at a time like mangacli.sh does)
+  2. download them with manga_dl.py, 3 at a time (Cloudflare sites too: each download takes a
+     profile from the pool in cf_pool.py, or opens a tab in one that is already open)
   3. score = PAGES downloaded per minute of wall-clock time (searching is not timed; counting pages
      means long and short chapters weigh the same),
      multiplied by the success rate (ok/tried), so unreliable sites rank lower
@@ -22,7 +22,7 @@ USAGE
     python test_sites.py --query "Solo Leveling" --query "One Piece"
                                                  # series tried in order until one is found on the site
     python test_sites.py --chapters 10 --jobs 3 --timeout 420
-    python test_sites.py --dl-args "--profile cf_profile"    # extra flags for manga_dl.py
+    python test_sites.py --dl-args "--debug"     # extra flags for manga_dl.py
     python test_sites.py --headed                # show the browsers (Cloudflare checks)
     python test_sites.py --show                  # just print the saved scores
 
@@ -47,7 +47,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 
-from manga_dl import SITES, supported_sites
+from manga_dl import supported_sites
 from manga_search import search_all, site_cfg
 from site_scores import load_scores, save_entry, site_score
 
@@ -144,8 +144,7 @@ def download_one(idx: int, url: str, root: Path, extra: list[str], timeout: int,
 def run_chapters(domain: str, chapters, args):
     """Download the chapters (jobs at a time); returns (results, wall seconds, jobs)."""
     extra = shlex.split(args.dl_args or "")
-    shared_profile = "--profile" in extra or bool(SITES.get(domain, {}).get("default_profile"))
-    jobs = 1 if shared_profile else args.jobs          # one shared browser profile: one at a time
+    jobs = args.jobs          # Cloudflare sites too: cf_pool hands each download its own profile / tab
     _DONE.update(n=0, total=len(chapters), ok=0, jobs=jobs, abort=False)
     tmp = Path(tempfile.mkdtemp(prefix="test_sites_"))
     try:
@@ -215,7 +214,7 @@ def main() -> None:
     ap.add_argument("--jobs", type=int, default=3, help="chapters downloaded in parallel (default 3)")
     ap.add_argument("--timeout", type=int, default=420, help="seconds allowed per chapter (default 420)")
     ap.add_argument("--search-timeout", type=float, default=240, help="seconds allowed for the chapter list")
-    ap.add_argument("--dl-args", help='extra flags for manga_dl.py, e.g. "--profile cf_profile"')
+    ap.add_argument("--dl-args", help='extra flags for manga_dl.py, e.g. "--debug"')
     ap.add_argument("--only-missing", action="store_true", help="skip sites that already have a score")
     ap.add_argument("--redo-failed", action="store_true",
                     help="test only sites that are untested or scored 0")

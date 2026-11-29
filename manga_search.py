@@ -26,15 +26,15 @@ OPTIONS
                         score first (python test_sites.py), untested sites after, alphabetically.
     --urls-site SITE    with --urls: take the links from this site instead of the best one
     --workers N         search N sites at the same time (default 1; mangacli.sh uses 2). Each worker
-                        has its own browser; Cloudflare sites that share ~/cf_chrome take turns
+                        has its own browser; Cloudflare sites take a profile from the pool (cf_pool.py)
     --sites a,b         only these sites (substring match: --sites fanfox,mangadex)
     --include-mirrors   also search sites that mirror another one (m.fanfox.net)
     --series-per-site N open the top N matching series per site and count chapters (default 1)
     --max-results N     keep up to N matching series per site in the report (default 5)
     --min-score X       how close a result title must be to your query, 0-1 (default 0.6)
-    --headed            show the browser (needed to click a Cloudflare check)
-    --profile DIR       reuse cookies between runs, same as manga_dl.py:
-                            python manga_search.py "x" --sites SITE --headed --profile cf_profile
+    --headed            show the browser (Cloudflare checks are auto-clicked either way)
+    (--profile / --launch / --no-launch are still accepted but do nothing: Cloudflare sites now use the
+     profile pool in cf_pool.py, profiles/profile1 ... next to the scripts)
     --debug             write debug/debug_search_<domain>.txt / _results.png|html / _series.png|html
     --probe             for --sites SITE: try EVERY known search-URL pattern and report which
                         ones produce results (use it when a site's search URL is wrong)
@@ -68,8 +68,8 @@ SITE CONFIG KEYS (SEARCH dict below; all optional)
     page_delay       ms to wait between pages (sites that rate-limit the pager)
     total_regex      regex with one group matching the list's total row count in the page text
                      ("of 394 items"); lets the report say when fewer rows were read
-    challenge_selector  CSS selector of a "verify you're human" popup. With --headed the run waits
-                     (up to 5 min) for you to solve it; headless it stops and says so
+    challenge_selector  CSS selector of a "verify you're human" popup; its checkbox is clicked
+                     automatically (if that fails the list is cut short and the report says so)
     series_wait      CSS selector to wait for on the series page
     virtual_list     CSS selector of a windowed ("virtualized") chapter list that only keeps the rows near
                      the viewport in the DOM (mangadot: 49 of 162 rows at a time). The page is scrolled
@@ -121,6 +121,7 @@ from urllib.parse import quote, quote_plus, urlparse, urlunparse
 
 from playwright.sync_api import sync_playwright
 
+import cf_pool
 from manga_dl import (BROWSER_ARGS, DEBUG_DIR, HIDE_WEBDRIVER, MD_API, UA, VIEWPORT, _api_json,
                       site_tag, supported_sites, wait_for_cloudflare)
 from site_scores import site_score
@@ -237,10 +238,10 @@ SEARCH: dict[str, dict] = {
                  "page_delay": 1500,
                  "total_regex": r"of (\d+) items",
                  "challenge_selector": "div.wafcap",
-                 "launch": True, "profile": "~/cf_chrome",      # run in a self-launched system Chromium
+                 "launch": True,                                 # run in the system Chrome (profile pool)
                  "latest": {"card": ".lrow", "chapter": ".lrow__ch"}},   # "CH.58" on each result card
     # toonkotsu.com: GUESS. Cloudflare-protected; URLs look like comix.to / mangafire.to, so it is
-    # launched in the system Chromium (profile ~/cf_chrome) like comix.to. Chapter list is generic
+    # run in the system Chrome (profile pool) like comix.to. Chapter list is generic
     # until a --debug run shows the real selectors (then set chapter_selector / next_selector).
     # Series page lists every scanlation version of a chapter (one row each, ~100 rows/page, 9 pages
     # for Berserk). Rows are <div.chapter-row> with an overlay <a>; the pager has numbered buttons
@@ -253,7 +254,7 @@ SEARCH: dict[str, dict] = {
                       "total_regex": r"Chapters \((\d+)\)",
                       "number_from": "text",
                       "page_delay": 600,
-                      "launch": True, "profile": "~/cf_chrome"},
+                      "launch": True},
     # MangaReader (WordPress) theme, search is plain /?s= (no post_type). Results are cards whose link
     # carries the title in title="...". The series page lists chapters in #chapterlist; the link text is
     # "Chapter 26 April 10, 2025", so the number is read from the href (.../<slug>-chapter-26/).
@@ -321,8 +322,8 @@ SEARCH: dict[str, dict] = {
     "zazamanga.com": {"status": "working", "host": "www.zazamanga.com", **_MADARA},
     # ---- new sites (manganato.gg confirmed; the rest GUESS)
     # manganato.gg / nelomanga.net: the search pages sit behind a Cloudflare Turnstile that keeps
-    # re-challenging Playwright's own Chromium, so they run in the self-launched system Chrome
-    # (profile ~/cf_chrome) like comix.to / toonkotsu.com. First run: add --headed and tick the box.
+    # re-challenging Playwright's own Chromium, so they run in the system Chrome
+    # (profile pool, cf_pool.py) like comix.to / toonkotsu.com; the box is clicked automatically.
     "manganato.gg": {"status": "working", "host": "www.manganato.gg",
                      "search": ["/search/story/{q}", "/search?q={q}"],
                      "chapter_selector": ".chapter-list a",
@@ -330,21 +331,21 @@ SEARCH: dict[str, dict] = {
                      # data-api-url="/api/manga/__SLUG__/chapters" (limit=-1 = everything)
                      "chapters_api": {"url": "/api/manga/{id}/chapters?limit=-1&offset=0",
                                       "chapter_url": "/manga/{slug}/chapter-{num}"},
-                     "launch": True, "profile": "~/cf_chrome"},
+                     "launch": True},
     "nelomanga.net": {"status": "guess", "host": "www.nelomanga.net",
                       "search": ["/search/story/{q}", "/search?q={q}"],
                       "chapter_selector": ".chapter-list a",    # rows link to vegetamanga.com
                       "chapters_api": {"url": "/api/manga/{id}/chapters?limit=-1&offset=0",
                                        "chapter_url": "/manga/{slug}/chapter-{num}"},
-                      "launch": True, "profile": "~/cf_chrome"},
+                      "launch": True},
     "vegetamanga.com": {"status": "working", "host": "www.vegetamanga.com",       # nelomanga's chapter host
                         "search": ["/search/story/{q}", "/search?q={q}"],
                         "chapter_selector": ".chapter-list a",
                         "chapters_api": {"url": "/api/manga/{id}/chapters?limit=-1&offset=0",
                                          "chapter_url": "/manga/{slug}/chapter-{num}"},
-                        "launch": True, "profile": "~/cf_chrome"},
-    # kagane.moe: configured from debug files. Cloudflare-protected, so it runs in the shared system Chrome
-    # (~/cf_chrome). The same title is listed once per translator/source (Asura Scans, Qi Scans, Tappytoon,
+                        "launch": True},
+    # kagane.moe: configured from debug files. Cloudflare-protected, so it runs in the system Chrome
+    # (profile pool). The same title is listed once per translator/source (Asura Scans, Qi Scans, Tappytoon,
     # Webtoon, Tapas ...), each with its own chapter count: "copies" labels every copy with its source, sorts
     # the fullest one first (that is the one whose chapters are read) and shows the others with their counts.
     # The series page lists 20 chapters per page behind a Next button; its rows are overlay links with no
@@ -358,7 +359,7 @@ SEARCH: dict[str, dict] = {
                    "total_regex": r"(\d+) chapters",
                    "total_distinct": True,      # stop on distinct chapter numbers, not raw link count
                    "page_delay": 400,
-                   "launch": True, "profile": "~/cf_chrome"},
+                   "launch": True},
     "mangapill.com": {"status": "guess", "search": ["/search?q={q}"],
                       "result_selector": 'a[href^="/manga/"]',
                       "chapter_selector": '#chapters a[href^="/chapters/"]'},
@@ -976,6 +977,7 @@ def try_click_turnstile(page, cfg: dict, dbg: Dbg, secs: int = 20) -> bool:
             box = _turnstile_box(page, dbg) if clicked < 3 else None
             if box and (clicked == 0 or time.time() - t0 > 7 * clicked):
                 x, y = box["x"] + 30, box["y"] + box["height"] / 2
+                page.bring_to_front()                       # tabs share one Chrome: this one must be in front
                 page.mouse.move(x - 60, y + 20, steps=8)
                 page.mouse.move(x, y, steps=12)
                 page.wait_for_timeout(300)
@@ -993,33 +995,14 @@ def try_click_turnstile(page, cfg: dict, dbg: Dbg, secs: int = 20) -> bool:
 
 
 def solve_challenge(page, cfg: dict, headed: bool, dbg: Dbg) -> bool:
-    """A 'verify you're human' popup is up. Try clicking its checkbox; if that fails and the run
-    is headed, wait for the person to solve it. True if gone."""
+    """A 'verify you're human' popup is up: click its checkbox automatically. True if it went away."""
     dbg.say("clicking the verify box ...")
-    if try_click_turnstile(page, cfg, dbg, 20 if not headed else 12):
+    if try_click_turnstile(page, cfg, dbg, 25):
         page.wait_for_timeout(2000)
         return True
-    if not headed:
-        dbg.say("verify box did not clear. Cloudflare flags headless browsers: install Xvfb "
-                "(Arch: sudo pacman -S xorg-server-xvfb) or add --headed")
-        return False
-    print("  security check on the page: solve it in the browser window "
-          "(waiting up to 5 minutes) ...", file=sys.stderr, flush=True)
-    try:
-        page.bring_to_front()
-        page.locator(cfg["challenge_selector"]).first.scroll_into_view_if_needed(timeout=2000)
-    except Exception:
-        pass
-    t0 = time.time()
-    while challenge_up(page, cfg) and time.time() - t0 < 300:
-        page.wait_for_timeout(1000)
-    if dbg.deadline:
-        dbg.deadline += time.time() - t0
-    gone = not challenge_up(page, cfg)
-    dbg.log("security check " + ("solved" if gone else "still up after 5 minutes"))
-    if gone:
-        page.wait_for_timeout(1500)
-    return gone
+    dbg.say("verify box did not clear. Cloudflare flags headless browsers: install Xvfb "
+            "(Debian: sudo apt install xvfb) or add --headed")
+    return False
 
 
 def collect_pages(page, cfg: dict, dbg: Dbg, headed: bool = False, max_pages: int = 300) -> list[dict]:
@@ -1064,8 +1047,8 @@ def collect_pages(page, cfg: dict, dbg: Dbg, headed: bool = False, max_pages: in
             dbg.log(f"next click failed: {type(e).__name__}: {str(e).splitlines()[0][:120]}")
             return None
 
-    blocked = ("a security check is blocking the chapter list; re-run with --headed "
-               "(solve it once, add --profile cf_profile to keep the session)")
+    blocked = ("a security check is blocking the chapter list and the auto-click "
+               "could not pass it (try again; --headed shows what happens)")
     # The popup can already be up when the page loads (the list is fetched after it), and the
     # list renders a moment later: handle the popup, then wait for the first rows to appear.
     for _ in range(48):
@@ -1144,7 +1127,7 @@ def collect_pages(page, cfg: dict, dbg: Dbg, headed: bool = False, max_pages: in
                 stopped = f"list stopped after page {n} even after the security check"
             else:
                 stopped = (f"a security check popped up after list page {n} and the run is headless; "
-                           f"re-run with --headed (solve it, add --profile cf_profile to keep the session)")
+                           f"and the auto-click could not pass it (try again; --headed shows what happens)")
         else:
             stopped = f"list page {n + 1} did not load after clicking next"
         dbg.log(stopped)
@@ -1221,8 +1204,8 @@ def get_chapters(page, url: str, cfg: dict, args, dbg: Dbg) -> list[Chapter]:
         if challenge_up(page, cfg):
             dbg.say("security check popup is up; trying to pass it")
             if not solve_challenge(page, cfg, args.headed, dbg):
-                dbg.warning = ("a security check is blocking the chapter list; re-run with --headed "
-                               "--chrome --profile cf_profile (tick the box once; later runs reuse it)")
+                dbg.warning = ("a security check is blocking the chapter list and the auto-click "
+                               "could not pass it (try again; --headed shows what happens)")
             dbg.snap(page, "after_challenge")
     for _ in range(3):                 # expand "show all chapters" style lists
         n = ev(page, JS_EXPAND)
@@ -1514,122 +1497,35 @@ def select_sites(names: str | None, include_mirrors: bool) -> list[str]:
             and (include_mirrors or not site_cfg(d).get("mirror_of"))]
 
 
-def _find_browser(path: str | None) -> str | None:
-    import shutil
-    for c in ([path] if path else []) + ["chromium", "google-chrome-stable", "google-chrome",
-                                        "chrome", "brave", "brave-browser", "chromium-browser"]:
-        if c and (shutil.which(c) or Path(c).is_file()):
-            return shutil.which(c) or c
-    return None
-
-
-def launch_for_cdp(args):
-    """Start the system Chromium/Chrome ourselves (own profile dir, remote-debugging port) and
-    return (process, cdp_url). Same thing as starting it by hand, but headless and automatic."""
-    import socket
-    import subprocess
-    import urllib.request
-    exe = _find_browser(getattr(args, "browser_path", None) or os.environ.get("MANGA_BROWSER"))
-    if not exe:
-        raise SystemExit("--launch: no chromium/chrome/brave found on PATH; give --browser-path /path/to/it")
-    with socket.socket() as so:
-        so.bind(("127.0.0.1", 0))
-        port = so.getsockname()[1]
-    prof = Path(args.profile or "~/cf_chrome").expanduser().resolve()
-    import shutil
-    cmd = [exe, f"--remote-debugging-port={port}", f"--user-data-dir={prof}",
-           "--no-first-run", "--no-default-browser-check", "--disable-background-networking"]
-    cmd += os.environ.get("MANGA_BROWSER_ARGS", "").split()      # e.g. --no-sandbox inside a container
-    env, extra = None, []
-    if not args.headed:
-        # Cloudflare fingerprints headless Chromium and fails the check. A normal (headed) browser
-        # on a virtual display (Xvfb) passes, and nothing shows on your screen.
-        xvfb = shutil.which("Xvfb")
-        if xvfb:
-            xp = subprocess.Popen([xvfb, "-displayfd", "1", "-screen", "0", "1280x2000x24", "-nolisten", "tcp"],
-                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-            num = (xp.stdout.readline() or "").strip()
-            if num.isdigit():
-                extra.append(xp)
-                env = {k: v for k, v in os.environ.items() if k != "WAYLAND_DISPLAY"}
-                env["DISPLAY"] = f":{num}"
-                cmd += ["--ozone-platform=x11", "--window-size=1280,2000", "--window-position=0,0"]
-            else:
-                xp.terminate()
-        if env is None:
-            note("(no Xvfb found: using headless, which Cloudflare often rejects. "
-                 "Arch: sudo pacman -S xorg-server-xvfb)")
-            cmd += ["--headless=new", "--window-size=1280,2000",
-                    "--user-agent=" + UA.replace("HeadlessChrome", "Chrome")]
-    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
-    extra.append(proc)
-
-    class _Group:
-        def terminate(self):
-            for q in reversed(extra):
-                try:
-                    q.terminate()
-                except Exception:
-                    pass
-
-        def quit(self, browser=None, secs: float = 10):
-            """Ask the browser to close itself (Browser.close) so it writes its cookies to the
-            profile; a plain SIGTERM right after the run can lose the Cloudflare cookie that
-            was just earned, which is what made the check come back on the next run."""
-            try:
-                if browser is not None:
-                    browser.new_browser_cdp_session().send("Browser.close")
-            except Exception:
-                pass
-            try:
-                proc.wait(timeout=secs)
-            except Exception:
-                pass
-            self.terminate()
-    url = f"http://127.0.0.1:{port}"
-    for _ in range(80):
-        try:
-            urllib.request.urlopen(url + "/json/version", timeout=1).read()
-            return _Group(), url
-        except Exception:
-            if proc.poll() is not None:
-                _Group().terminate()
-                raise SystemExit(f"--launch: {exe} exited at once (is another instance using {prof}?)")
-            time.sleep(0.25)
-    _Group().terminate()
-    raise SystemExit("--launch: browser did not open its debugging port")
-
-
 from contextlib import contextmanager
 
 
 @contextmanager
 def site_context(pw, ctx, domain: str, args):
-    """The browser context to use for one site. Sites flagged "launch" in SEARCH get their own
-    system Chromium (started + stopped here) unless --cdp / --launch / --no-launch say otherwise."""
+    """The browser context to use for one site. Sites flagged "launch" in SEARCH (Cloudflare) run in
+    the system Chrome from the profile pool: a fresh browser on a free profile, or a new tab in one that
+    is already open. --cdp (a browser you started yourself) overrides that."""
     cfg = site_cfg(domain)
-    if (not cfg.get("launch") or getattr(args, "cdp", None) or getattr(args, "launch", False)
-            or getattr(args, "no_launch", False)):
+    if not cfg.get("launch") or getattr(args, "cdp", None):
         yield ctx
         return
-    sub = argparse.Namespace(**vars(args))
-    sub.profile = getattr(args, "profile", None) or cfg.get("profile", "~/cf_chrome")
     try:
-        proc, url = launch_for_cdp(sub)
-        note(f"(browser profile: {Path(sub.profile).expanduser()})")
-    except SystemExit as e:
-        note(f"(auto-launch skipped: {e}; using the default browser)")
+        lease = cf_pool.acquire(bool(getattr(args, "headed", False)), say=note)
+    except Exception as e:
+        if ctx is None:
+            raise RuntimeError(f"no browser profile available: {e}")
+        note(f"(profile pool not used: {e}; using the default browser)")
         yield ctx
         return
     br = None
     try:
-        br = pw.chromium.connect_over_cdp(url)
+        br = pw.chromium.connect_over_cdp(lease.cdp)
         yield br.contexts[0] if br.contexts else br.new_context()
     finally:
-        proc.quit(br)              # graceful: lets Chrome save the profile's cookies first
+        lease.release(br)          # the last one out closes the Chrome (graceful: cookies saved)
         try:
             if br:
-                br.close()
+                br.close()         # just disconnects
         except Exception:
             pass
 
@@ -1647,43 +1543,37 @@ def open_browser(pw, args):
     kw = {"channel": "chrome", "ignore_default_args": ["--enable-automation"]} if chrome else {}
     ua = {} if chrome else {"user_agent": UA}
     view = {"no_viewport": True} if args.headed else {"viewport": VIEWPORT}
-    if args.profile:
-        ctx = pw.chromium.launch_persistent_context(
-            str(args.profile), headless=not args.headed, args=BROWSER_ARGS, **ua, **kw, **view)
-        browser = None
-    else:
-        browser = pw.chromium.launch(headless=not args.headed, args=BROWSER_ARGS, **kw)
-        ctx = browser.new_context(**ua, **view)
+    browser = pw.chromium.launch(headless=not args.headed, args=BROWSER_ARGS, **kw)
+    ctx = browser.new_context(**ua, **view)
     if not chrome:
         ctx.add_init_script(HIDE_WEBDRIVER)
     return browser, ctx
 
 
 def _needs_own_chrome(domain: str, args) -> bool:
-    """True when site_context() will start the shared system Chromium (profile ~/cf_chrome) for this site.
-    Only one such browser can use that profile at a time."""
-    return bool(site_cfg(domain).get("launch")) and not (
-        getattr(args, "cdp", None) or getattr(args, "launch", False) or getattr(args, "no_launch", False))
+    """True when site_context() will take a profile from the pool (system Chrome) for this site."""
+    return bool(site_cfg(domain).get("launch")) and not getattr(args, "cdp", None)
 
 
 def search_all(query: str, sites: list[str] | None = None, *, headed: bool = False,
-               debug: bool = False, profile: str | None = None, min_score: float = MIN_SCORE,
+               debug: bool = False, min_score: float = MIN_SCORE,
                max_results: int = MAX_RESULTS, series_per_site: int = SERIES_PER_SITE,
                include_mirrors: bool = False, links: bool = False,
                stop_after: int = STOP_AFTER, chrome: bool = False,
-               cdp: str | None = None, launch: bool = False,
-               browser_path: str | None = None, no_launch: bool = False,
-               site_timeout: float = 240, workers: int = WORKERS) -> list[SiteResult]:
+               cdp: str | None = None, browser_path: str | None = None,
+               site_timeout: float = 240, workers: int = WORKERS, **_legacy) -> list[SiteResult]:
     """Search every (or the given) supported site; returns one SiteResult per site searched.
-    `workers` sites are searched at the same time (each worker has its own browser; sites that need the
-    shared Cloudflare Chrome profile take turns). Stops early once `stop_after` sites have a match
+    `workers` sites are searched at the same time (each worker has its own browser; Cloudflare sites take
+    a profile from the pool, or a new tab in one that is open). Stops early once `stop_after` sites have a match
     (0 = search them all), so the list can be shorter than the number of sites; with workers > 1 the
     sites already running when the limit is hit still finish."""
     global _STATUS_ON
-    args = argparse.Namespace(headed=headed, debug=debug, profile=profile, min_score=min_score,
+    if browser_path:
+        os.environ["MANGA_BROWSER"] = browser_path
+    args = argparse.Namespace(headed=headed, debug=debug, min_score=min_score,
                               max_results=max_results, series_per_site=series_per_site, links=links,
-                              chrome=chrome, cdp=cdp, launch=launch, browser_path=browser_path,
-                              no_launch=no_launch, site_timeout=site_timeout)
+                              chrome=chrome, cdp=cdp, browser_path=browser_path,
+                              site_timeout=site_timeout)
     known = [row["domain"] for row in supported_sites()]
     if sites and all(s in known for s in sites):      # already exact domains (as main() passes):
         domains = list(sites)                         # don't substring-match m.fanfox.net back in
@@ -1691,9 +1581,9 @@ def search_all(query: str, sites: list[str] | None = None, *, headed: bool = Fal
         domains = select_sites(",".join(sites) if sites else None, include_mirrors)
 
     workers = max(1, int(workers or 1))
-    if workers > 1 and (args.cdp or args.launch or args.profile):
-        # one shared browser / one profile dir cannot be driven from two threads at once
-        print("      (--cdp / --launch / --profile use a single browser: searching one site at a time)",
+    if workers > 1 and args.cdp:
+        # one browser of yours cannot be driven from two threads at once
+        print("      (--cdp uses a single browser: searching one site at a time)",
               file=sys.stderr)
         workers = 1
     workers = min(workers, max(1, len(domains)))
@@ -1702,28 +1592,17 @@ def search_all(query: str, sites: list[str] | None = None, *, headed: bool = Fal
 
     _STATUS_ON = sys.stderr.isatty()
     lock = threading.Lock()                 # guards pending / results / counters
-    chrome_lock = threading.Lock()          # held while a site runs in the shared ~/cf_chrome browser
     pending = list(range(len(domains)))     # indexes into domains, in search order
     results: dict[int, SiteResult] = {}
     state = {"started": 0, "done": 0, "stopped": False}
 
     def take():
-        """Next site this worker may start: (index, holds_chrome_lock), None = nothing left,
-        'wait' = only a Chrome-profile site is left and another worker is using it."""
+        """Index of the next site this worker should search, None = nothing left."""
         with lock:
             if state["stopped"] or not pending:
                 return None
-            for k, i in enumerate(pending):
-                if _needs_own_chrome(domains[i], args):
-                    if not chrome_lock.acquire(blocking=False):
-                        continue
-                    pending.pop(k)
-                    state["started"] += 1
-                    return i, True
-                pending.pop(k)
-                state["started"] += 1
-                return i, False
-            return "wait"
+            state["started"] += 1
+            return pending.pop(0)
 
     def worker():
         pw_cm = sync_playwright()
@@ -1731,14 +1610,11 @@ def search_all(query: str, sites: list[str] | None = None, *, headed: bool = Fal
         browser = ctx = None
         try:
             while True:
-                job = take()
-                if job is None:
+                i = take()
+                if i is None:
                     return
-                if job == "wait":
-                    time.sleep(0.5)
-                    continue
-                i, held = job
                 d = domains[i]
+                held = _needs_own_chrome(d, args)        # runs in a pooled Chrome, not the default browser
                 _TL.buf, _TL.domain = [], d
                 with _OUT_LOCK:
                     _ACTIVE[d] = "starting"
@@ -1754,9 +1630,6 @@ def search_all(query: str, sites: list[str] | None = None, *, headed: bool = Fal
                         raise
                     r = SiteResult(d, site_cfg(d).get("status", "guess"),
                                    error=f"{type(e).__name__}: {(str(e).splitlines() or [''])[0]}"[:220])
-                finally:
-                    if held:
-                        chrome_lock.release()
                 tail = r.error or (f"{len(r.series)} match(es)"
                                    + (f", {len(r.series[0].chapters)} chapters" if r.series and r.series[0].fetched else ""))
                 lines, _TL.buf = _TL.buf, None
@@ -1802,12 +1675,8 @@ def search_all(query: str, sites: list[str] | None = None, *, headed: bool = Fal
 def _search_serial(query: str, domains: list[str], args, stop_after: int) -> list[SiteResult]:
     """One site at a time (the original behaviour)."""
     results = []
-    proc = None
-    if getattr(args, "launch", False) and not getattr(args, "cdp", None):
-        proc, args.cdp = launch_for_cdp(args)
     with sync_playwright() as pw:
-        explicit = bool(args.cdp or args.launch or args.no_launch)
-        need_default = explicit or any(not site_cfg(d).get("launch") for d in domains)
+        need_default = bool(args.cdp) or any(not site_cfg(d).get("launch") for d in domains)
         browser, ctx = open_browser(pw, args) if need_default else (None, None)
         try:
             for i, d in enumerate(domains, 1):
@@ -1825,8 +1694,6 @@ def _search_serial(query: str, domains: list[str], args, stop_after: int) -> lis
                           file=sys.stderr)
                     break
         finally:
-            if proc:
-                proc.quit(browser)
             try:
                 if browser or ctx:
                     (browser or ctx).close()
@@ -1853,24 +1720,21 @@ def main() -> None:
     ap.add_argument("--max-results", type=int, default=MAX_RESULTS)
     ap.add_argument("--min-score", type=float, default=MIN_SCORE)
     ap.add_argument("--headed", action="store_true")
-    ap.add_argument("--profile", metavar="DIR")
+    ap.add_argument("--profile", metavar="DIR", help=argparse.SUPPRESS)       # old flag: accepted, ignored
     ap.add_argument("--chrome", action="store_true",
                     help="use installed Google Chrome (real UA, no automation flag); Cloudflare's "
                          "checkbox is far likelier to pass than in Playwright's Chromium")
     ap.add_argument("--cdp", metavar="URL",
                     help="attach to a Chrome you started yourself, e.g. http://127.0.0.1:9222")
-    ap.add_argument("--launch", action="store_true",
-                    help="start the system Chromium/Chrome/Brave yourself-style (headless unless --headed) "
-                         "and attach to it; profile dir = --profile (default cf_chrome)")
-    ap.add_argument("--no-launch", action="store_true",
-                    help="don't auto-launch the system Chromium for sites that want it (comix.to)")
+    ap.add_argument("--launch", action="store_true", help=argparse.SUPPRESS)      # old flag: accepted, ignored
+    ap.add_argument("--no-launch", action="store_true", help=argparse.SUPPRESS)   # old flag: accepted, ignored
     ap.add_argument("--site-timeout", type=float, default=240, metavar="SECS",
                     help="max seconds per site for the chapter list, 0 = no limit (default 240)")
     ap.add_argument("--workers", type=int, default=WORKERS, metavar="N",
                     help=f"search N sites at the same time (default {WORKERS}); each worker runs its own "
-                         "browser. Sites that need the shared Cloudflare Chrome profile take turns. "
-                         "Ignored (1) with --cdp / --launch / --profile")
-    ap.add_argument("--browser-path", metavar="EXE", help="browser binary for --launch")
+                         "browser. Cloudflare sites take a profile from the pool (profiles/ folder). "
+                         "Ignored (1) with --cdp")
+    ap.add_argument("--browser-path", metavar="EXE", help="browser binary for the Cloudflare sites (default: chromium / chrome on PATH)")
     ap.add_argument("--debug", action="store_true")
     ap.add_argument("--probe", action="store_true",
                     help="with --sites SITE: try every search-URL pattern and report which work")
@@ -1907,8 +1771,7 @@ def main() -> None:
 
     print(f"Searching {len(domains)} site(s) for {query!r} ...", file=sys.stderr)
     results = search_all(query, domains, headed=args.headed, debug=args.debug,
-                         profile=args.profile, chrome=args.chrome, cdp=args.cdp, launch=args.launch,
-                         browser_path=args.browser_path, no_launch=args.no_launch,
+                         chrome=args.chrome, cdp=args.cdp, browser_path=args.browser_path,
                          site_timeout=args.site_timeout, min_score=args.min_score,
                          max_results=args.max_results, series_per_site=args.series_per_site,
                          include_mirrors=True, links=args.links, stop_after=args.stop_after,
