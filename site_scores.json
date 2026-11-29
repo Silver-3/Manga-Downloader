@@ -95,6 +95,18 @@
     "tested": "2026-11-28 22:41",
     "tried": 10
   },
+  "kagane.moe": {
+    "error": "ch 2: then later runs reuse the cleared session.; ch 3: then later runs reuse the cleared session.; ch 5: then later runs reuse the cleared session.",
+    "jobs": 3,
+    "ok": 4,
+    "pages": 87,
+    "query": "overgeared",
+    "score": 16.7,
+    "seconds": 125.3,
+    "series": "Overgeared [Asura Scans]",
+    "tested": "2026-11-29 17:59",
+    "tried": 10
+  },
   "mangaball.com": {
     "error": "",
     "jobs": 3,
