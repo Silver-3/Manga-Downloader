@@ -139,6 +139,8 @@ HIDE_WEBDRIVER = "Object.defineProperty(navigator, 'webdriver', {get: () => unde
 #   expected_js   : JS returning the chapter's total page count, if the page shows it
 #   eager         : every page <img> is in the DOM from the start, so stop scrolling as
 #                   soon as all of them are collected
+#   num_parent    : CSS selector of an ancestor whose data-page/data-number is the page number
+#                   (for canvas/img elements that carry no number themselves)
 #   dismiss       : CSS selectors of popups/close buttons to click (tried every step)
 #   paged         : one page per URL: {"count_js": JS -> page count,
 #                   "page_url": (regex, template with {n}),
@@ -258,6 +260,20 @@ SITES = {
     "manganato.gg": _NATO,
     "nelomanga.net": _NATO,
     "vegetamanga.com": _NATO,    # nelomanga's chapter links point here
+    "kagane.moe": {
+        # Configured from a debug file. Cloudflare loops on Playwright's Chromium, so run in the system
+        # Chrome (profile ~/cf_chrome, shared with search/metadata). First time: add --headed and tick the box.
+        # Scroll reader: one div[data-page=N] per page (77 for a 77-page chapter), virtualized (only pages near
+        # the viewport are rendered). Each page has a hidden blob: <img alt="Page N"> plus a <canvas> that
+        # shows the page, so the canvases are the pages. Selecting only those keeps out the hidden blob
+        # <img>s, the series cover (/api/v2/image/...) and the comment avatars the generic filter let in.
+        "title_strip": [r"(?i)\s*[-|–—·]\s*Kagane.*$"],
+        "system_chrome": True,
+        "chrome_profile": "~/cf_chrome",
+        "selector": 'div[data-page] div[role="img"] canvas',   # the role=img div is mounted once the page is decoded
+        "num_parent": "div[data-page]",   # canvases carry no number themselves
+        "expected_js": "() => document.querySelectorAll('div[data-page]').length || null",
+    },
     "mangapill.com": {
         "title_strip": [r"(?i)\s*[-|–—]\s*Manga\s*Pill.*$"],
         "selector": "img.js-page",          # lazy-loaded (data-src)
@@ -422,6 +438,8 @@ SITE_INFO = {
                       "example": "https://www.nelomanga.net/manga/lore-olympus/chapter-280-1"},
     "vegetamanga.com": {"status": "working", "notes": "same engine as manganato.gg; runs in the system Chrome (profile ~/cf_chrome, shared with search/metadata); first time add --headed",
                         "example": "https://www.vegetamanga.com/manga/infinite-decryption-the-strongest-level-0/chapter-69"},
+    "kagane.moe": {"status": "working", "notes": "Cloudflare; runs in the system Chrome (profile ~/cf_chrome, shared with search/metadata); first time add --headed; pages are canvases in a virtualized scroll reader",
+                   "example": "https://kagane.moe/series/overgeared-01a05dbc-ae30-7307-84ec-2cbc752e8ce1/reader/chapter-1-01a05ec4-67a8-70d5-ad63-35261ce06652"},
     "mangapill.com": {"status": "working", "example": "https://mangapill.com/chapters/2-11200000/one-piece-chapter-1200"},
     "mangatoon.mobi": {"status": "working", "notes": "vertical strip; failed images are re-fetched from the CDN hosts; locked (coin) episodes can't be downloaded; chapter number from the page title",
                        "example": "https://mangatoon.mobi/en/watch/785/1591"},
@@ -601,7 +619,7 @@ JS_DISMISS = r"""
 # the site already revoked) the decoded image is drawn onto a canvas instead; if the
 # canvas is tainted (cross-origin), b64 stays null and Python downloads src.
 JS_COLLECT = r"""
-async ([minSide, selector, known, group]) => {
+async ([minSide, selector, known, group, numSel]) => {
   const PLACEHOLDER = /\/(loading|spinner|placeholder)[^\/]*$/i;
   const knownSet = new Set(known);
   const out = [];
@@ -611,6 +629,11 @@ async ([minSide, selector, known, group]) => {
     r.readAsDataURL(blob);
   });
   const numOf = (el) => {
+    if (numSel) {   // per-site: page number lives on an ancestor wrapper (e.g. div[data-page])
+      const p = el.closest(numSel);
+      const v = p && (p.getAttribute('data-page') || p.getAttribute('data-number'));
+      if (v) return v;
+    }
     const numEl = el.closest('[data-number]');
     let num = numEl ? numEl.getAttribute('data-number') : null;
     if (!num && el.getAttribute('data-page')) num = el.getAttribute('data-page');
@@ -633,6 +656,23 @@ async ([minSide, selector, known, group]) => {
       const sub = g ? [...g.querySelectorAll(selector || 'img')].indexOf(el) : 0;
       if (el.tagName === 'CANVAS') {
         if (el.width < minSide || el.height < minSide) continue;
+        if (numSel) {   // canvas is drawn from the page's <img>: wait until that has loaded
+          const w = el.closest(numSel), im = w && w.querySelector('img');
+          if (im && !im.complete) continue;
+          // the page's own labels must agree with its wrapper number (a recycled element that
+          // still shows another page is skipped now and collected again once it has settled)
+          const wn = w && (w.getAttribute('data-page') || w.getAttribute('data-number'));
+          let bad = false;
+          for (const l of w ? w.querySelectorAll('img[alt], [role="img"][aria-label]') : []) {
+            const m = (l.getAttribute('alt') || l.getAttribute('aria-label') || '').match(/(\d+)\s*$/);
+            if (m && wn && m[1] !== wn) bad = true;
+          }
+          if (bad) continue;
+          // still being drawn (e.g. tiles painted one by one)? two reads a moment apart must match
+          const a1 = el.toDataURL('image/png');
+          await new Promise((r) => setTimeout(r, 150));
+          if (el.toDataURL('image/png') !== a1) continue;
+        }
         if (num && knownSet.has('n' + num)) continue;
         const url = el.toDataURL('image/png');
         const key = num ? 'n' + num : 'c' + url.length + ':' + url.slice(-80);
@@ -1333,7 +1373,7 @@ def download_chapter(url: str, out_dir: str | Path = ".", headed: bool = False,
 
         def harvest() -> bool:
             new = False
-            for item in page.evaluate(JS_COLLECT, [min_side, selector, list(pages), group]):
+            for item in page.evaluate(JS_COLLECT, [min_side, selector, list(pages), group, cfg.get("num_parent")]):
                 data, ext = fetch_item(item)
                 if data:
                     num = int(item["num"]) if item["num"] and item["num"].isdigit() else None
@@ -1518,6 +1558,14 @@ def download_chapter(url: str, out_dir: str | Path = ".", headed: bool = False,
             ctx.close()
 
     items = list(pages.values())
+    if len(items) > 1:      # identical pictures under two page numbers usually mean a wrongly matched page
+        import hashlib
+        seen: dict[str, int | None] = {}
+        for i in sorted(items, key=lambda i: (i[0] is None, i[0] or 0)):
+            h = hashlib.sha1(i[3]).hexdigest()
+            if h in seen and len(i[3]) > 20_000:
+                print(f"WARNING: page {i[0]} is identical to page {seen[h]} (possible mix-up)", file=sys.stderr)
+            seen.setdefault(h, i[0])
     if items and all(i[0] is not None for i in items):
         items.sort(key=lambda i: i[0])              # sort by page number
     else:

@@ -63,6 +63,8 @@ SITE CONFIG KEYS (SEARCH dict below; all optional)
     next_selector    CSS selector of the pager's "next page" button, for chapter lists split into
                      pages: it is clicked until it is gone/disabled, collecting links from every
                      page (set chapter_selector too, so the page change can be detected)
+    total_distinct   True = total_regex is compared with the number of distinct chapter numbers read (not links), and
+                     every page is read only once its rows stop changing (pagers that swap rows in pieces)
     page_delay       ms to wait between pages (sites that rate-limit the pager)
     total_regex      regex with one group matching the list's total row count in the page text
                      ("of 394 items"); lets the report say when fewer rows were read
@@ -72,6 +74,9 @@ SITE CONFIG KEYS (SEARCH dict below; all optional)
     virtual_list     CSS selector of a windowed ("virtualized") chapter list that only keeps the rows near
                      the viewport in the DOM (mangadot: 49 of 162 rows at a time). The page is scrolled
                      through the list and the rows are collected as they render
+    copies           {"card": CSS, "source": CSS, "count_regex", "latest_regex"}: the site lists one title several times (one copy
+                     per translator/source). Each result card's source badge is added to the title as [Source], the
+                     copies are sorted by the chapter count on their card, and the fullest is the one that is opened
     number_from      "text" or "href": where to read the chapter number (default: text, then href)
     bare_numbers     chapter links whose text is just "12" or "#12" count too
     chapters_api     {"url": "/api/...{id}", "chapter_url": "/read/{id}/{cid}"}: fetch the full chapter
@@ -338,6 +343,22 @@ SEARCH: dict[str, dict] = {
                         "chapters_api": {"url": "/api/manga/{id}/chapters?limit=-1&offset=0",
                                          "chapter_url": "/manga/{slug}/chapter-{num}"},
                         "launch": True, "profile": "~/cf_chrome"},
+    # kagane.moe: configured from debug files. Cloudflare-protected, so it runs in the shared system Chrome
+    # (~/cf_chrome). The same title is listed once per translator/source (Asura Scans, Qi Scans, Tappytoon,
+    # Webtoon, Tapas ...), each with its own chapter count: "copies" labels every copy with its source, sorts
+    # the fullest one first (that is the one whose chapters are read) and shows the others with their counts.
+    # The series page lists 20 chapters per page behind a Next button; its rows are overlay links with no
+    # text (aria-label "Read Ch. 350: Farewell"), and the URL holds "chapter-350-<uuid>" (the uuid starts
+    # with 01.., which read as 350.01), so the number is taken from the label, not the href.
+    "kagane.moe": {"status": "working", "search": ["/search?q={q}"],
+                   "copies": {"card": 'article[class*="group/card"]', "source": 'span[title^="Source:"]'},
+                   "chapter_selector": 'a[href*="/reader/chapter-"]',
+                   "next_selector": 'button[aria-label="Next"]',
+                   "number_from": "text",
+                   "total_regex": r"(\d+) chapters",
+                   "total_distinct": True,      # stop on distinct chapter numbers, not raw link count
+                   "page_delay": 400,
+                   "launch": True, "profile": "~/cf_chrome"},
     "mangapill.com": {"status": "guess", "search": ["/search?q={q}"],
                       "result_selector": 'a[href^="/manga/"]',
                       "chapter_selector": '#chapters a[href^="/chapters/"]'},
@@ -469,6 +490,7 @@ class Series:
     fetched: bool = False         # chapters were looked up (only the top N series are)
     note: str = ""                # warning about the chapter list (incomplete, gaps, ...)
     latest: str = ""              # latest chapter shown on the search listing (fallback when the list is blocked)
+    count: int = 0                # chapter count shown on the search listing (sites with several copies of a title)
 
 
 @dataclass
@@ -716,6 +738,24 @@ JS_LATEST = r"""
 """
 
 
+# Search cards of a site that lists the same title several times (one copy per translator / source):
+# card text (chapter count, latest chapter) and the source badge, keyed by the series path.
+JS_COPIES = r"""
+(c) => {
+  const out = {};
+  for (const card of document.querySelectorAll(c.card)) {
+    const a = card.querySelector('a[href*="/series/"]');
+    if (!a) continue;
+    const src = c.source ? card.querySelector(c.source) : null;
+    out[new URL(a.href, location.href).pathname.replace(/\/$/, '')] = {
+      text: (card.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 400),
+      source: src ? (src.getAttribute('title') || src.textContent || '').replace(/^Source:\s*/i, '').trim() : ''};
+  }
+  return out;
+}
+"""
+
+
 def search_candidates(page, url: str, host: str, cfg: dict, query: str, args, dbg: Dbg):
     """Load one search URL and return (final_url, candidates, link_count, page_title)."""
     load(page, url, args.headed, cfg.get("result_wait"))
@@ -736,6 +776,24 @@ def search_candidates(page, url: str, host: str, cfg: dict, query: str, args, db
             dbg.log("latest chapter per listing: " + ", ".join(f"{c.title[:30]}={c.latest or '?'}" for c in cands[:5]))
         except Exception as e:
             dbg.log(f"latest-chapter read failed: {type(e).__name__}")
+    if cfg.get("copies") and cands:    # same title once per translator/source: label each copy, fullest first
+        cc = cfg["copies"]
+        try:
+            m = ev(page, JS_COPIES, cc) or {}
+            cnt_rx = re.compile(cc.get("count_regex", r"(\d+)\s*ch\b"), re.I)
+            late_rx = re.compile(cc.get("latest_regex", r"\bCh\.\s*(\d+(?:\.\d+)?)"))
+            for c in cands:
+                d = m.get(urlparse(c.url).path.rstrip("/"), {})
+                mc, ml = cnt_rx.search(d.get("text", "")), late_rx.search(d.get("text", ""))
+                c.count = int(mc.group(1)) if mc else 0
+                c.latest = ml.group(1) if ml else c.latest
+                if d.get("source"):
+                    c.title = f"{c.title} [{d['source']}]"
+            cands.sort(key=lambda c: (-c.count, -c.score))     # stable: ties keep the site's order
+            dbg.log("copies (most chapters first): " + ", ".join(
+                f"{c.title[:40]}={c.count} ch/latest {c.latest or '?'}" for c in cands[:8]))
+        except Exception as e:
+            dbg.log(f"copy details read failed: {type(e).__name__}")
     dbg.say(f"search page loaded: {len(cands)} matching title(s)")
     title = page.title()
     dbg.log(f"search url : {url}", f"final url  : {page.url}", f"page title : {title}",
@@ -1026,15 +1084,41 @@ def collect_pages(page, cfg: dict, dbg: Dbg, headed: bool = False, max_pages: in
         total = int(m.group(1)) if m else None
         dbg.log(f"list total from page text: {total}")
     stopped = ""
+
+    def stable_links() -> list[dict]:
+        """The page's links once three reads 250 ms apart agree: a pager that swaps its rows in
+        pieces would otherwise be read half-rendered (rows missing, rows of the old page mixed in)."""
+        prev, cur, agree = None, [], 0
+        for _ in range(14):
+            cur = ev(page, JS_CHAPTER_LINKS, sel)
+            k = tuple(l["href"] for l in cur)
+            agree = agree + 1 if k == prev else 0
+            if agree >= 2:             # three identical reads in a row (~0.5 s)
+                break
+            prev = k
+            page.wait_for_timeout(250)
+        return cur
+
+    def row_num(r: dict):
+        n, _ = chapter_number(r["href"], r["text"], cfg)
+        if n is None and r.get("title"):
+            n, _ = chapter_number(r["href"], r["title"], cfg)
+        return n
+
+    def have_rows() -> int:
+        # total_distinct: the page's total counts chapters, but links can repeat or be extras
+        # (buttons, other sections), so count distinct chapter numbers instead of links
+        return len({row_num(r) for r in raw} - {None}) if cfg.get("total_distinct") else len(raw)
+
     for n in range(1, max_pages + 1):
-        links = ev(page, JS_CHAPTER_LINKS, sel)
+        links = stable_links() if cfg.get("total_distinct") else ev(page, JS_CHAPTER_LINKS, sel)
         key = tuple(l["href"] for l in links)
         new = [l for l in links if l["href"] not in seen]
         seen.update(l["href"] for l in new)
         raw += new
         dbg.log(f"list page {n}: {len(links)} links, {len(new)} new")
         if n == 1 or n % 3 == 0:
-            dbg.say(f"chapter list page {n}: {len(raw)}" + (f" of {total}" if total else "") + " rows so far")
+            dbg.say(f"chapter list page {n}: {have_rows()}" + (f" of {total}" if total else "") + " rows so far")
         if not new:
             break
         if dbg.expired():
@@ -1043,7 +1127,7 @@ def collect_pages(page, cfg: dict, dbg: Dbg, headed: bool = False, max_pages: in
             break
         if cfg.get("page_delay"):
             page.wait_for_timeout(cfg["page_delay"])
-        if total and len(raw) >= total:
+        if total and have_rows() >= total:
             break
         clicked = click_next(n)
         if clicked is not True:
@@ -1065,8 +1149,8 @@ def collect_pages(page, cfg: dict, dbg: Dbg, headed: bool = False, max_pages: in
             stopped = f"list page {n + 1} did not load after clicking next"
         dbg.log(stopped)
         break
-    if total and len(raw) < total:
-        dbg.warning = (f"read {len(raw)} of {total} list rows"
+    if total and have_rows() < total:
+        dbg.warning = (f"read {have_rows()} of {total} list rows"
                        + (f": {stopped}" if stopped else ""))
     elif stopped:
         dbg.warning = stopped
@@ -1376,7 +1460,8 @@ def print_report(results: list[SiteResult], query: str, args) -> None:
             if s.note:
                 print(f"{'':>13}! {s.note}")
             for o in r.series[1:]:
-                print(f"{'':>13}also matched: {o.title} ({o.score:.2f}) {o.url}")
+                extra = f"  [{o.count} ch, latest {o.latest or '?'}]" if o.count else ""
+                print(f"{'':>13}also matched: {o.title} ({o.score:.2f}){extra} {o.url}")
     if none:
         print("\nNot found on: " + ", ".join(r.domain for r in none))
     if errs:

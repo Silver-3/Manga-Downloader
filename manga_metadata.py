@@ -59,6 +59,8 @@ SITE CONFIG KEYS (META dict below; all optional)
     description_selector CSS selector of the synopsis (innerText is used, so paragraphs stay)
     genre_selector       CSS selector of the genre/tag <a> elements (one per genre)
     author_selector / artist_selector / status_selector / year_selector / type_selector
+    type_label           regex (case-insensitive) of the label that names the type when the site calls it something other than
+                         "Type" (kagane.moe: r"^format$"); the value next to that label is the type
     description_exact    True = description_selector is the whole synopsis: never "complete" it from a bigger element when
                          it ends in "..." / "…" (a real trailing "…" made the reader grab the comments too)
     expand               list of CSS selectors to click first ("Read more" buttons)
@@ -321,6 +323,15 @@ META: dict[str, dict] = {
     "manganato.gg": {"status": "working", **_NATO},
     "nelomanga.net": {"status": "working", **_NATO},
     "vegetamanga.com": {"status": "working", **_NATO},
+    # kagane.moe: configured from a debug file. JSON-LD (ComicSeries) gives title, genres and the synopsis; the
+    # "Details" grid has Status and a "Format" row (Manhwa ...) that the generic reader doesn't know as a type.
+    # The synopsis is markdown: "**Original Webtoon:** [Kakaopage](...) **Official Translations:** ..." and a
+    # "[This series was migrated from the old Kagane ...]" note follow the real text, so both are cut off.
+    # No author/artist on the page for most copies (a few carry them in the JSON-LD: used when present).
+    "kagane.moe": {"status": "working",
+                   "type_label": r"^format$",
+                   "description_strip": [r"\s*\*\*[^*\n]{2,40}:\*\*.*$",
+                                        r"\s*\[This series was migrated from the old Kagane[^\]]*\]\s*$"]},
     "mangapill.com": {"status": "working"},
     # Series page (/en/<slug>?content_id=N) read by a real run: name, genres (the .detail-tags-info links),
     # description and author were all found by the generic reader. The page has no type field, and chapter 1's
@@ -714,7 +725,8 @@ JS_META = r"""
   if (st) out.how.status = cfg.status_selector ? 'status_selector' : 'label'; out.status = st;
   let yr = all(cfg.year_selector).map(e => clean(e.textContent))[0] || labelText(/^(year|released?|release (year|date)|published|publication)\s*[:：]?$/i);
   if (yr) out.how.year = cfg.year_selector ? 'year_selector' : 'label'; out.year = yr;
-  let ty = all(cfg.type_selector).map(e => clean(e.textContent))[0] || labelText(/^type\s*[:：]?$/i)
+  let ty = all(cfg.type_selector).map(e => clean(e.textContent))[0]
+           || labelText(cfg.type_label ? new RegExp(cfg.type_label, 'i') : /^type\s*[:：]?$/i)
            || inlineText('type|format');
   if (ty) out.how.type = cfg.type_selector ? 'type_selector' : 'label'; out.type = ty;
   return out;
@@ -820,7 +832,7 @@ def page_meta(sctx, domain: str, url: str, cfg: dict, args, dbg: MDbg) -> Meta:
         if not raw:
             raw = ev(page, JS_META, {k: cfg.get(k) for k in (
             "title_selector", "description_selector", "genre_selector", "author_selector",
-                "artist_selector", "status_selector", "year_selector", "type_selector", "description_exact", "genre_class_prefix")})
+                "artist_selector", "status_selector", "year_selector", "type_selector", "type_label", "description_exact", "genre_class_prefix")})
         if cfg.get("year_regex") and not re.search(r"\b(19|20)\d{2}\b", raw.get("year") or ""):
             m = re.search(cfg["year_regex"], page.content())
             if m:

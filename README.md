@@ -2,7 +2,7 @@
 
 A manga downloader made using python and indexes 25+ sites
 
-# Supported sites (27)
+# Supported sites (28)
 - asurascans.com
 - atsu.moe
 - bato1.co.uk
@@ -11,6 +11,7 @@ A manga downloader made using python and indexes 25+ sites
 - en-thunderscans.com
 - comix.to
 - fanfox.net (mirror m.fanfox.net)
+- kagane.moe
 - mangaball.com
 - mangacherri.com
 - mangadex.org

@@ -36,6 +36,18 @@
       "notes": ""
     },
     {
+      "domain": "manganato.gg",
+      "mode": "browser",
+      "status": {
+        "download": "working",
+        "search": "working",
+        "metadata": "working"
+      },
+      "score": 1638.2,
+      "example": "https://www.manganato.gg/manga/lore-olympus/chapter-280-1",
+      "notes": "Cloudflare; runs in the system Chrome (profile ~/cf_chrome, shared with search/metadata); first time add --headed"
+    },
+    {
       "domain": "bato1.co.uk",
       "mode": "browser",
       "status": {
@@ -72,6 +84,18 @@
       "notes": ""
     },
     {
+      "domain": "mangatoon.mobi",
+      "mode": "browser",
+      "status": {
+        "download": "working",
+        "search": "working",
+        "metadata": "working"
+      },
+      "score": 472.3,
+      "example": "https://mangatoon.mobi/en/watch/785/1591",
+      "notes": "vertical strip; failed images are re-fetched from the CDN hosts; locked (coin) episodes can't be downloaded; chapter number from the page title"
+    },
+    {
       "domain": "mangadex.org",
       "mode": "api",
       "status": {
@@ -82,6 +106,18 @@
       "score": 442.9,
       "example": "https://mangadex.org/chapter/ae0267af-0785-466b-bb80-fddf2b44abec",
       "notes": "official API, no browser"
+    },
+    {
+      "domain": "nelomanga.net",
+      "mode": "browser",
+      "status": {
+        "download": "working",
+        "search": "guess",
+        "metadata": "working"
+      },
+      "score": 390.6,
+      "example": "https://www.nelomanga.net/manga/lore-olympus/chapter-280-1",
+      "notes": "same engine as manganato.gg; chapter links go to vegetamanga.com; runs in the system Chrome (~/cf_chrome)"
     },
     {
       "domain": "fanfox.net",
@@ -118,6 +154,18 @@
       "score": 350.3,
       "example": "https://www.zazamanga.com/manga/after-ten-millennia-in-hell/chapter-1",
       "notes": ""
+    },
+    {
+      "domain": "vegetamanga.com",
+      "mode": "browser",
+      "status": {
+        "download": "working",
+        "search": "working",
+        "metadata": "working"
+      },
+      "score": 312.8,
+      "example": "https://www.vegetamanga.com/manga/infinite-decryption-the-strongest-level-0/chapter-69",
+      "notes": "same engine as manganato.gg; runs in the system Chrome (profile ~/cf_chrome, shared with search/metadata); first time add --headed"
     },
     {
       "domain": "atsu.moe",
@@ -204,6 +252,30 @@
       "notes": ""
     },
     {
+      "domain": "drakecomic.net",
+      "mode": "browser",
+      "status": {
+        "download": "working",
+        "search": "working",
+        "metadata": "working"
+      },
+      "score": 181.6,
+      "example": "https://drakecomic.net/series/comic/i-shall-seal-the-heavens/chapter/61",
+      "notes": "coin-locked chapters can't be downloaded"
+    },
+    {
+      "domain": "mangapill.com",
+      "mode": "browser",
+      "status": {
+        "download": "working",
+        "search": "guess",
+        "metadata": "working"
+      },
+      "score": 137.4,
+      "example": "https://mangapill.com/chapters/2-11200000/one-piece-chapter-1200",
+      "notes": ""
+    },
+    {
       "domain": "mangago.me",
       "mode": "paged",
       "status": {
@@ -252,7 +324,7 @@
       "notes": ""
     },
     {
-      "domain": "drakecomic.net",
+      "domain": "kagane.moe",
       "mode": "browser",
       "status": {
         "download": "working",
@@ -260,8 +332,8 @@
         "metadata": "working"
       },
       "score": 0.0,
-      "example": "https://drakecomic.net/series/comic/i-shall-seal-the-heavens/chapter/61",
-      "notes": "coin-locked chapters can't be downloaded"
+      "example": "https://kagane.moe/series/overgeared-01a05dbc-ae30-7307-84ec-2cbc752e8ce1/reader/chapter-1-01a05ec4-67a8-70d5-ad63-35261ce06652",
+      "notes": "Cloudflare; runs in the system Chrome (profile ~/cf_chrome, shared with search/metadata); first time add --headed; pages are canvases in a virtualized scroll reader"
     },
     {
       "domain": "m.fanfox.net",
@@ -276,54 +348,6 @@
       "notes": "one page per URL"
     },
     {
-      "domain": "manganato.gg",
-      "mode": "browser",
-      "status": {
-        "download": "working",
-        "search": "working",
-        "metadata": "working"
-      },
-      "score": 0.0,
-      "example": "https://www.manganato.gg/manga/lore-olympus/chapter-280-1",
-      "notes": "Cloudflare; runs in the system Chrome (profile ~/cf_chrome, shared with search/metadata); first time add --headed"
-    },
-    {
-      "domain": "mangapill.com",
-      "mode": "browser",
-      "status": {
-        "download": "working",
-        "search": "guess",
-        "metadata": "working"
-      },
-      "score": 0.0,
-      "example": "https://mangapill.com/chapters/2-11200000/one-piece-chapter-1200",
-      "notes": ""
-    },
-    {
-      "domain": "mangatoon.mobi",
-      "mode": "browser",
-      "status": {
-        "download": "working",
-        "search": "working",
-        "metadata": "working"
-      },
-      "score": 0.0,
-      "example": "https://mangatoon.mobi/en/watch/785/1591",
-      "notes": "vertical strip; failed images are re-fetched from the CDN hosts; locked (coin) episodes can't be downloaded; chapter number from the page title"
-    },
-    {
-      "domain": "nelomanga.net",
-      "mode": "browser",
-      "status": {
-        "download": "working",
-        "search": "guess",
-        "metadata": "working"
-      },
-      "score": 0.0,
-      "example": "https://www.nelomanga.net/manga/lore-olympus/chapter-280-1",
-      "notes": "same engine as manganato.gg; chapter links go to vegetamanga.com; runs in the system Chrome (~/cf_chrome)"
-    },
-    {
       "domain": "toonkotsu.com",
       "mode": "browser",
       "status": {
@@ -334,18 +358,6 @@
       "score": 0.0,
       "example": "https://toonkotsu.com/title/fbyayo-tensei-shitara-sainou-ga-atta-ken-isekai-itte-mo-doryoku-suru/1842221-chapter-1-1/1",
       "notes": "Cloudflare; uses cf_profile by default (first time: add --headed to solve the check). Paged reader: pages flipped with ArrowRight"
-    },
-    {
-      "domain": "vegetamanga.com",
-      "mode": "browser",
-      "status": {
-        "download": "working",
-        "search": "working",
-        "metadata": "working"
-      },
-      "score": 0.0,
-      "example": "https://www.vegetamanga.com/manga/infinite-decryption-the-strongest-level-0/chapter-69",
-      "notes": "same engine as manganato.gg; runs in the system Chrome (profile ~/cf_chrome, shared with search/metadata); first time add --headed"
     }
   ]
 }
