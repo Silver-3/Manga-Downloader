@@ -87,8 +87,8 @@ SEARCH_ARGS="${SEARCH_ARGS:-}"
 SEARCH_JOBS="${SEARCH_JOBS:-2}"    # sites searched at once
 [[ $SEARCH_JOBS =~ ^[1-9][0-9]*$ ]] || SEARCH_JOBS=2
 JOBS="${JOBS:-3}"                # parallel chapters PER SITE
-FIND_SITES="${FIND_SITES:-5}"    # sources the search looks for
-MAX_SITES="${MAX_SITES:-3}"      # most sites you can download from
+FIND_SITES="${FIND_SITES:-6}"    # sources the search looks for
+MAX_SITES="${MAX_SITES:-4}"      # most sites you can download from
 DL_ARGS="${DL_ARGS:-}"
 COMICINFO="${COMICINFO:-1}"
 META_ARGS="${META_ARGS:-}"
