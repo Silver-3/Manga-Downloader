@@ -20,6 +20,10 @@
 # If the series already has a folder in the Stump library, its first chapter's ComicInfo.xml is cloned into each
 # new chapter (only <Number> and the "source: <site>" line change) and the series-info screen is skipped.
 #
+# On the "series info" screen you can also pick "custom folder": browse (starts in STUMP_DIR) to a folder with existing .cbz files; the first
+# ComicInfo.xml found there is cloned into each new chapter and the new chapters are saved into that folder.
+# If the folder has no ComicInfo.xml (or isn't a folder) the series-info question is asked again.
+#
 # Keep this file next to manga_dl.py, manga_search.py and supported_sites.json.
 #
 # Optional environment variables:
@@ -354,9 +358,148 @@ done
 META_KIND="none"      # src | mangadex | none
 META_IDX=-1           # index into SRC_* when META_KIND=src
 META_DOM=""
+META_NOTE=""          # message shown on the series-info screen (e.g. "no ComicInfo.xml found")
+CUSTOM_DIR=""         # folder with existing chapters, when chosen on the series-info screen
+
+# first .cbz/.zip under a folder (2 levels deep, files directly in it first) that holds a ComicInfo.xml
+find_folder_template() {
+  "$PYTHON" - "$1" <<'PY' 2>/dev/null
+import sys, zipfile
+from pathlib import Path
+root = Path(sys.argv[1])
+cands = []
+for p in root.rglob("*"):
+    try:
+        depth = len(p.relative_to(root).parts)
+        if depth <= 3 and p.is_file() and p.suffix.lower() in (".cbz", ".zip"):
+            cands.append((depth, p.name.lower(), p))
+    except Exception:
+        pass
+for _, _, p in sorted(cands):
+    try:
+        with zipfile.ZipFile(p) as zf:
+            if "ComicInfo.xml" in zf.namelist():
+                print(p)
+                break
+    except Exception:
+        pass
+PY
+}
+
+# list the sub-folders of $dir into names[] / cnts[] (.cbz count of each); used by pick_folder (dynamic scope)
+_fp_load() {
+  local d f ng=0
+  shopt -q nullglob && ng=1
+  shopt -s nullglob
+  names=(); cnts=()
+  for d in "$dir"/*/; do
+    d=${d%/}; names+=("${d##*/}")
+    f=("$d"/*.cbz); cnts+=("${#f[@]}")
+  done
+  f=("$dir"/*.cbz); here=${#f[@]}
+  (( ng )) || shopt -u nullglob
+}
+
+# go to the parent folder, cursor on the one we came from (uses pick_folder's variables)
+_fp_up() {
+  local i prev
+  [[ $dir == / ]] && return
+  prev=${dir##*/}; dir="$(dirname -- "$dir")"; _fp_load; cur=0; top=0
+  for ((i = 0; i < ${#names[@]}; i++)); do [[ ${names[i]} == "$prev" ]] && { cur=$((i + 1)); break; }; done
+}
+
+# interactive folder browser. usage: pick_folder START_DIR -> FOLDER_PICK (return 1 if cancelled)
+FOLDER_PICK=""
+pick_folder() {
+  local dir=$1 cur=0 top=0 view n i p prev note="" here=0 line cnt label
+  local -a names=() cnts=()
+  [[ -d $dir ]] || dir=$HOME
+  dir="$(cd -- "$dir" 2>/dev/null && pwd)" || dir=/
+  _fp_load
+  printf '\e[?25l\e[?7l'
+  LINES_SHOWN=0
+  while :; do
+    n=$(( ${#names[@]} + 1 ))                      # row 0 is the parent folder
+    frame_start
+    view=$((ROWS - 9)); (( view < 3 )) && view=3; (( view > n )) && view=n
+    (( cur > n - 1 )) && cur=$((n - 1))
+    (( cur < top )) && top=$cur
+    (( cur >= top + view )) && top=$((cur - view + 1))
+    emit ""
+    emit "${BOLD}Pick the folder with the existing chapters${RST}"
+    fitv "$dir" $((COLS - 24)); emit "${CYN}${FITV}${RST}  ${DIM}($here .cbz here)${RST}"
+    emit ""
+    for ((i = top; i < top + view; i++)); do
+      if (( i == 0 )); then label="../  (parent folder)"; cnt=""
+      else
+        label="${names[i-1]}/"; cnt=""
+        (( cnts[i-1] > 0 )) && cnt="${cnts[i-1]} cbz"
+      fi
+      fitv "$label" $((COLS - 20)); label=$FITV
+      if (( i == cur )); then line=$(printf ' %s>%s %s%-*s%s %s%s%s' "$REV" "$RST" "$REV" $((COLS - 20)) "$label" "$RST" "$DIM" "$cnt" "$RST")
+      else line=$(printf '   %-*s %s%s%s' $((COLS - 20)) "$label" "$DIM" "$cnt" "$RST"); fi
+      emit "$line"
+    done
+    (( ${#names[@]} == 0 )) && emit "${DIM}   (no sub-folders)${RST}"
+    emit "${DIM}  showing $((top + 1))-$((top + view)) of $n${RST}"
+    emit "${YEL}${note}${RST}"
+    emit "${DIM}up/down move · enter/right open · left/backspace up · space select highlighted · s select this folder · p type a path · q back${RST}"
+    frame_flush
+    read_key
+    note=""
+    case $KEY in
+      $'\e[A'|$'\eOA'|k) (( cur > 0 )) && cur=$((cur - 1)) ;;
+      $'\e[B'|$'\eOB'|j) (( cur < n - 1 )) && cur=$((cur + 1)) ;;
+      $'\e[5~') cur=$((cur - view)); (( cur < 0 )) && cur=0 ;;
+      $'\e[6~') cur=$((cur + view)); (( cur > n - 1 )) && cur=$((n - 1)) ;;
+      $'\e[H'|$'\e[1~'|g) cur=0 ;;
+      $'\e[F'|$'\e[4~'|G) cur=$((n - 1)) ;;
+      ''|$'\e[C'|$'\eOC'|l)                           # open the highlighted folder (or go up)
+        if (( cur == 0 )); then _fp_up
+        elif [[ -r ${dir%/}/${names[cur-1]} ]]; then
+          dir="${dir%/}/${names[cur-1]}"; _fp_load; cur=0; top=0
+        else note="Can't open that folder."; fi ;;
+      $'\e[D'|$'\eOD'|h|$'\x7f'|$'\b') _fp_up ;;     # parent folder, cursor on the one we came from
+      ' ') if (( cur == 0 )); then note="Move onto a folder first (or press s to pick the folder you are in)."
+           else FOLDER_PICK="${dir%/}/${names[cur-1]}"; break; fi ;;
+      s|S) FOLDER_PICK="$dir"; break ;;
+      p|P) frame_erase; printf '\e[?25h\e[?7h'
+           read -e -r -i "${dir%/}/" -p "${BOLD}Path:${RST} " p || p=""
+           printf '\e[?25l\e[?7l'; LINES_SHOWN=0
+           p="${p#"${p%%[![:space:]]*}"}"; p="${p%"${p##*[![:space:]]}"}"
+           p="${p#\'}"; p="${p%\'}"; p="${p#\"}"; p="${p%\"}"
+           p="${p/#\~/$HOME}"
+           if [[ -z $p ]]; then :
+           elif [[ -d $p ]]; then dir="$(cd -- "$p" && pwd)"; _fp_load; cur=0; top=0
+           else note="Not a folder: $p"; fi ;;
+      q|Q|$'\e') frame_erase; printf '\e[?25h\e[?7h'; return 1 ;;
+    esac
+  done
+  frame_erase
+  printf '\e[?25h\e[?7h'
+  return 0
+}
+
+# browse for the folder; on success sets CUSTOM_DIR + TEMPLATE and returns 0.
+# Otherwise sets META_NOTE and returns 1, so the series-info question is asked again.
+ask_meta_folder() {
+  local found start=$STUMP_DIR
+  [[ -d $start ]] || start=$HOME
+  if ! pick_folder "$start"; then META_NOTE="No folder chosen."; return 1; fi
+  found="$(find_folder_template "$FOLDER_PICK")"
+  if [[ -z $found ]]; then
+    META_NOTE="No ComicInfo.xml found in the .cbz files under $FOLDER_PICK - choose the series info again."
+    return 1
+  fi
+  CUSTOM_DIR="$(dirname -- "$found")"
+  TEMPLATE="$found"
+  return 0
+}
+
 pick_meta_site() {
-  local cur=0 i n line tag note="" cnt
+  local cur=0 i n line tag note="$META_NOTE" cnt
   local -a lab=() kind=() idx=()
+  META_NOTE=""
   for ((i = 0; i < ${#SRC_DOM[@]}; i++)); do
     tag=""; (( SRC_SEL[i] )) && tag=" (downloading)"
     lab+=("${SRC_DOM[i]}${tag}"); kind+=(src); idx+=("$i")
@@ -364,6 +507,7 @@ pick_meta_site() {
   if [[ " ${SRC_DOM[*]} " != *" mangadex.org "* ]]; then
     lab+=("mangadex.org (search by name)"); kind+=(mangadex); idx+=(-1)
   fi
+  lab+=("custom folder - clone ComicInfo.xml from existing files"); kind+=(folder); idx+=(-1)
   lab+=("none - no ComicInfo.xml"); kind+=(none); idx+=(-1)
   n=${#lab[@]}
   cur=${PICK_IDX[0]}                       # default: the best site you ticked
@@ -410,11 +554,20 @@ fi
 if [[ -n $TEMPLATE ]]; then
   echo "${DIM}Series already in the library: ComicInfo.xml will be cloned from $(basename -- "$TEMPLATE").${RST}"
 elif [[ $COMICINFO != 0 && -f manga_metadata.py ]]; then
-  pick_meta_site
-  case $META_KIND in
-    src)      META_DOM="${SRC_DOM[META_IDX]}" ;;
-    mangadex) META_DOM="mangadex.org" ;;
-  esac
+  while :; do
+    pick_meta_site
+    [[ $META_KIND == folder ]] || break
+    ask_meta_folder && break          # nothing usable in that folder: ask again
+  done
+  if [[ -n $CUSTOM_DIR ]]; then
+    META_KIND="none"                  # nothing to fetch, the ComicInfo.xml is cloned
+    echo "${DIM}ComicInfo.xml will be cloned from $(basename -- "$TEMPLATE") in $CUSTOM_DIR.${RST}"
+  else
+    case $META_KIND in
+      src)      META_DOM="${SRC_DOM[META_IDX]}" ;;
+      mangadex) META_DOM="mangadex.org" ;;
+    esac
+  fi
 fi
 
 # series title: from the series-info site if it is one of the found sources, else the best site you ticked
@@ -559,7 +712,11 @@ SEEN_STRIP=0; SEEN_PAGED=0     # set from the "format:" line manga_dl.py prints 
 # STUMP_DIR itself (.../Books/Manga) is created when its parent exists; if the parent is missing too
 # (drive not mounted / another machine) the Stump step is skipped.
 [[ -d $STUMP_DIR ]] || { [[ -d "$(dirname "$STUMP_DIR")" ]] && mkdir -p "$STUMP_DIR"; }
-if [[ -d $STUMP_DIR ]]; then
+if [[ -n $CUSTOM_DIR ]]; then
+  DEST_DIR="$CUSTOM_DIR"                          # the folder you pointed at: new chapters go next to the old ones
+  FOLDER="$(basename -- "$DEST_DIR")"
+  echo "${DIM}Chapters will be saved to $DEST_DIR${RST}"
+elif [[ -d $STUMP_DIR ]]; then
   if [[ ! -f stump_sync.py ]]; then
     echo "${YEL}stump_sync.py not found next to mangacli.sh: files stay in $DL_DIR.${RST}"
   elif [[ -n $TEMPLATE ]]; then
