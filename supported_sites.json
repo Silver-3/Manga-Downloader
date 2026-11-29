@@ -300,6 +300,18 @@
       "notes": ""
     },
     {
+      "domain": "mangatoon.mobi",
+      "mode": "browser",
+      "status": {
+        "download": "working",
+        "search": "working",
+        "metadata": "working"
+      },
+      "score": 0.0,
+      "example": "https://mangatoon.mobi/en/watch/785/1591",
+      "notes": "vertical strip; failed images are re-fetched from the CDN hosts; locked (coin) episodes can't be downloaded; chapter number from the page title"
+    },
+    {
       "domain": "nelomanga.net",
       "mode": "browser",
       "status": {

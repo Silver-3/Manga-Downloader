@@ -262,6 +262,23 @@ SITES = {
         "title_strip": [r"(?i)\s*[-|–—]\s*Manga\s*Pill.*$"],
         "selector": "img.js-page",          # lazy-loaded (data-src)
     },
+    "mangatoon.mobi": {
+        # Configured from a debug file. Episodes are vertical strips: <div class="pictures"> holds one
+        # <img class="lazyload_img" data-src=...> per page (alt "<name> - Episode N - <index>"). The page's
+        # own error handler retries a failed image on 3 other CDN hosts and then swaps in
+        # /images/content_cover_default.png (the "MangaToon" cover): that placeholder is excluded here, and
+        # pages that never loaded are downloaded directly from the CDN hosts afterwards (cdn_fallback).
+        # The URL ids are not the chapter number, so it comes from the <title>. Locked episodes can't be downloaded.
+        "title_strip": [r"(?i)\s*[-|–—]\s*Manga\s*Toon.*$"],
+        "long_strip": True,
+        "selector": '.pictures img.lazyload_img:not([src*="content_cover_default"])',
+        "expected_js": "() => document.querySelectorAll('.pictures img.lazyload_img').length || null",
+        "cdn_fallback": {
+            "list_selector": ".pictures img.lazyload_img",
+            "hosts": ["en-c-pic-aliyun.mangatoon.mobi", "en-c-pic-tencent.mangatoon.mobi",
+                      "en-c-pic-tencent.itoon.org", "en.c.pic.mangatoon.mobi"],
+        },
+    },
     "drakecomic.net": {
         "title_strip": [r"(?i)\s*[-|–—]\s*Drake\s*(?:Scans|Comic).*$"],
         "url_chapter": r"/chapter/(\d+(?:\.\d+)?)",
@@ -406,6 +423,8 @@ SITE_INFO = {
     "vegetamanga.com": {"status": "working", "notes": "same engine as manganato.gg; runs in the system Chrome (profile ~/cf_chrome, shared with search/metadata); first time add --headed",
                         "example": "https://www.vegetamanga.com/manga/infinite-decryption-the-strongest-level-0/chapter-69"},
     "mangapill.com": {"status": "working", "example": "https://mangapill.com/chapters/2-11200000/one-piece-chapter-1200"},
+    "mangatoon.mobi": {"status": "working", "notes": "vertical strip; failed images are re-fetched from the CDN hosts; locked (coin) episodes can't be downloaded; chapter number from the page title",
+                       "example": "https://mangatoon.mobi/en/watch/785/1591"},
     "drakecomic.net": {"status": "working", "notes": "coin-locked chapters can't be downloaded",
                        "example": "https://drakecomic.net/series/comic/i-shall-seal-the-heavens/chapter/61"},
 }
@@ -1426,6 +1445,40 @@ def download_chapter(url: str, out_dir: str | Path = ".", headed: bool = False,
                       file=sys.stderr)
                 selector, min_side = None, MIN_SIDE
                 harvest()
+
+        fb = cfg.get("cdn_fallback")
+        if fb and expected and len(pages) < expected:
+            # some images failed in the browser (the site swaps in a default cover): fetch them directly,
+            # trying the original URL and then the same path on each alternative CDN host
+            todo = page.evaluate("""(sel) => [...document.querySelectorAll(sel)].map((el, i) => {
+                const m = (el.alt || '').match(/(\\d+)\\s*$/);
+                return {num: m ? m[1] : String(i), idx: i, url: new URL(el.dataset.src || el.src, location.href).href};
+            })""", fb["list_selector"])
+            for it in todo:
+                key = "n" + it["num"]
+                if key in pages:
+                    continue
+                u = urlparse(it["url"])
+                cands = [it["url"]] + [it["url"].replace(u.netloc, h) for h in fb.get("hosts", []) if h != u.netloc]
+                got = None
+                for attempt in range(2):
+                    for cand in cands:
+                        try:
+                            r = ctx.request.get(cand, headers={"Referer": page.url})
+                            ct = r.headers.get("content-type", "")
+                            body = r.body() if r.ok else b""
+                            if len(body) > 5000 and ct.startswith("image/"):
+                                got = (ct.split("/")[1].split(";")[0].replace("jpeg", "jpg"), body)
+                                break
+                        except Exception:
+                            pass
+                    if got:
+                        break
+                    time.sleep(1.0)
+                if got:
+                    pages[key] = (int(it["num"]) if it["num"].isdigit() else None, float(it["idx"]), got[0], got[1], 0)
+                if debug:
+                    print(f"cdn fallback page {it['num']}: {'ok' if got else 'FAILED'}", file=sys.stderr)
 
         if (trusted and expected and len(pages) != expected) or \
                 (not trusted and expected and len(pages) < expected):

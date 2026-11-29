@@ -289,6 +289,17 @@ SEARCH: dict[str, dict] = {
     "mangapill.com": {"status": "guess", "search": ["/search?q={q}"],
                       "result_selector": 'a[href^="/manga/"]',
                       "chapter_selector": '#chapters a[href^="/chapters/"]'},
+    # Search page confirmed from a debug file: results are <div class="recommend-item"><a href=".../en/<slug>?content_id=N">
+    # wrapping only the cover <img alt="<title>"> (the title text sits outside the link, the alt is used).
+    # Series page = /en/<slug>?content_id=N; its episode rows are not confirmed yet (the reader page's
+    # episode list is <div class="episode-info"><a href="/en/watch/<id>/<ep id>"> with "<n>" + "Episode <n>" in
+    # separate spans, hence text2). Series-page selectors are a GUESS until a --debug run of a series.
+    "mangatoon.mobi": {"status": "working", "search": ["/en/search?word={q}"],
+                       "result_wait": ".recommend-item a",
+                       "result_selector": ".recommend-comics .recommend-item a",
+                       "series_wait": 'a[href*="/watch/"]',
+                       "chapter_selector": 'a[href*="/watch/"]',
+                       "number_from": "text2"},
     "drakecomic.net": {"status": "working", "search": ["/series?search={q}"],
                        "result_skip": r"/series/novel/",
                        "result_wait": 'a[href*="/series/"]',

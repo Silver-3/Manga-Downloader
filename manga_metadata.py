@@ -72,6 +72,9 @@ SITE CONFIG KEYS (META dict below; all optional)
                          (WordPress posts: "wp-manga-genre-"; "wp-manga-genre-martial-arts" -> "Martial Arts"). Joined to genre_selector's.
     description_strip    list of regexes removed (once, first match) from the synopsis: site boilerplate around it
     type_from_description  regex run on the raw synopsis when no type was found (group 1 = the type; "(Source: WEBTOON)")
+    long_strip           True = every series on the site is read as a vertical strip: "Long Strip" is always added (for sites
+                         whose reader stacks pages into one scrolling column but cuts them into ~1000x1414 slices, so the
+                         page_ratio shape test would say "paged"; same reason as "long_strip" in manga_dl.py)
     page_ratio           True = when nothing says Long Strip, open chapter 1 and measure its page shapes with
                          manga_dl's image_size / LONG_STRIP_RATIO (median height/width >= 3 adds "Long Strip")
     no_artist            True = the site has no artist field; drop whatever the generic reader guessed
@@ -319,6 +322,14 @@ META: dict[str, dict] = {
     "nelomanga.net": {"status": "working", **_NATO},
     "vegetamanga.com": {"status": "working", **_NATO},
     "mangapill.com": {"status": "working"},
+    # Series page (/en/<slug>?content_id=N) read by a real run: name, genres (the .detail-tags-info links),
+    # description and author were all found by the generic reader. The page has no type field, and chapter 1's
+    # pages are cut into ~1000x1414 slices (page_ratio 1.41 = "paged"), but the reader is one vertical scroll
+    # column for every series, so Long Strip is forced. Status ("completed") is in .detail-status.
+    "mangatoon.mobi": {"status": "working", "no_expand": True, "long_strip": True,
+                       "title_selector": "h1.detail-title",
+                       "genre_selector": ".detail-tags-info a",
+                       "status_selector": ".detail-status"},
     "drakecomic.net": {"status": "working"},
 }
 DEFAULT_META: dict = {"status": "guess"}
@@ -846,7 +857,9 @@ def page_meta(sctx, domain: str, url: str, cfg: dict, args, dbg: MDbg) -> Meta:
         typ0 = re.sub(r"[^a-z ]", "", (raw.get("type") or "").lower()).strip()
         has_signal = (typ0 in LONG_STRIP_TYPES
                       or any(str(g).lower() in LONG_STRIP_GENRES | {"long strip"} for g in raw.get("genres") or []))
-        if cfg.get("page_ratio") and not has_signal:
+        if cfg.get("long_strip"):
+            strip = True
+        elif cfg.get("page_ratio") and not has_signal:
             try:
                 strip = chapter_page_shape(page, cfg, dbg)
             except Exception as e:
