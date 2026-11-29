@@ -208,7 +208,7 @@
       "mode": "paged",
       "status": {
         "download": "working",
-        "search": "guess",
+        "search": "working",
         "metadata": "working"
       },
       "score": 116.5,
@@ -291,9 +291,9 @@
       "domain": "mangapill.com",
       "mode": "browser",
       "status": {
-        "download": "guess",
+        "download": "working",
         "search": "guess",
-        "metadata": "guess"
+        "metadata": "working"
       },
       "score": 0.0,
       "example": "https://mangapill.com/chapters/2-11200000/one-piece-chapter-1200",

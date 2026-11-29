@@ -20,7 +20,7 @@ A manga downloader made using python and indexes 25+ sites
 - mangahere.cc
 - mangakatana.com
 - manganato.gg
-- mangapill.com (in progress)
+- mangapill.com
 - mangaplus.shueisha.co.jp
 - mgeko.cc
 - nelomanga.net

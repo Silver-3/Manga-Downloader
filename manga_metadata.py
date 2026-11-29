@@ -318,7 +318,7 @@ META: dict[str, dict] = {
     "manganato.gg": {"status": "working", **_NATO},
     "nelomanga.net": {"status": "working", **_NATO},
     "vegetamanga.com": {"status": "working", **_NATO},
-    "mangapill.com": {"status": "guess"},
+    "mangapill.com": {"status": "working"},
     "drakecomic.net": {"status": "working"},
 }
 DEFAULT_META: dict = {"status": "guess"}

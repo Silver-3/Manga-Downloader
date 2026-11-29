@@ -405,7 +405,7 @@ SITE_INFO = {
                       "example": "https://www.nelomanga.net/manga/lore-olympus/chapter-280-1"},
     "vegetamanga.com": {"status": "working", "notes": "same engine as manganato.gg; runs in the system Chrome (profile ~/cf_chrome, shared with search/metadata); first time add --headed",
                         "example": "https://www.vegetamanga.com/manga/infinite-decryption-the-strongest-level-0/chapter-69"},
-    "mangapill.com": {"status": "guess", "example": "https://mangapill.com/chapters/2-11200000/one-piece-chapter-1200"},
+    "mangapill.com": {"status": "working", "example": "https://mangapill.com/chapters/2-11200000/one-piece-chapter-1200"},
     "drakecomic.net": {"status": "working", "notes": "coin-locked chapters can't be downloaded",
                        "example": "https://drakecomic.net/series/comic/i-shall-seal-the-heavens/chapter/61"},
 }
