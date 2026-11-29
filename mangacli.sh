@@ -28,6 +28,7 @@
 #   FIND_SITES   sources to look for in the search  (default: 5)
 #   MAX_SITES    most sites you can download from   (default: 3)
 #   SEARCH_ARGS  extra flags for manga_search.py    e.g. SEARCH_ARGS="--stop-after 0"
+#   SEARCH_JOBS  sites searched at the same time    (default: 2; 1 = one after the other)
 #   DL_ARGS      extra flags for manga_dl.py        e.g. DL_ARGS="--profile cf_profile"
 #                (--profile means ONE shared browser profile, so everything then runs one at a time)
 #   JOBS         chapters downloaded in parallel PER SITE   (default: 3)
@@ -83,6 +84,8 @@ if [[ -z ${PYTHON:-} ]]; then
 fi
 DL_DIR="${DL_DIR:-./downloads}"
 SEARCH_ARGS="${SEARCH_ARGS:-}"
+SEARCH_JOBS="${SEARCH_JOBS:-2}"    # sites searched at once
+[[ $SEARCH_JOBS =~ ^[1-9][0-9]*$ ]] || SEARCH_JOBS=2
 JOBS="${JOBS:-3}"                # parallel chapters PER SITE
 FIND_SITES="${FIND_SITES:-5}"    # sources the search looks for
 MAX_SITES="${MAX_SITES:-3}"      # most sites you can download from
@@ -219,14 +222,14 @@ QUERY="${QUERY#"${QUERY%%[![:space:]]*}"}"; QUERY="${QUERY%"${QUERY##*[![:space:
 JSON="$(mktemp "${TMPDIR:-/tmp}/mangacli.XXXXXX.json")"
 echo
 if [[ -n $SITES_ARG ]]; then
-  echo "${DIM}Searching only: $SITES_ARG ...${RST}"
+  echo "${DIM}Searching only: $SITES_ARG ($SEARCH_JOBS at a time) ...${RST}"
   _site_flags=(--sites "$SITES_ARG" --stop-after 0)
 else
-  echo "${DIM}Searching supported sites (stops after $FIND_SITES sources have it)...${RST}"
+  echo "${DIM}Searching supported sites, $SEARCH_JOBS at a time (stops after $FIND_SITES sources have it)...${RST}"
   _site_flags=(--stop-after "$FIND_SITES")
 fi
 # shellcheck disable=SC2086
-"$PYTHON" manga_search.py "$QUERY" "${_site_flags[@]}" $SEARCH_ARGS --json "$JSON" >/dev/null </dev/null
+"$PYTHON" manga_search.py "$QUERY" "${_site_flags[@]}" --workers "$SEARCH_JOBS" $SEARCH_ARGS --json "$JSON" >/dev/null </dev/null
 if [[ ! -s $JSON ]]; then
   echo "${RED}Search failed or found nothing.${RST} Run:  $PYTHON manga_search.py \"$QUERY\"  to see why." >&2
   exit 1

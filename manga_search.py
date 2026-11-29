@@ -25,6 +25,8 @@ OPTIONS
                         site). Sites are tried in the order --list-sites shows them: best speed
                         score first (python test_sites.py), untested sites after, alphabetically.
     --urls-site SITE    with --urls: take the links from this site instead of the best one
+    --workers N         search N sites at the same time (default 1; mangacli.sh uses 2). Each worker
+                        has its own browser; Cloudflare sites that share ~/cf_chrome take turns
     --sites a,b         only these sites (substring match: --sites fanfox,mangadex)
     --include-mirrors   also search sites that mirror another one (m.fanfox.net)
     --series-per-site N open the top N matching series per site and count chapters (default 1)
@@ -104,6 +106,7 @@ import os
 import re
 import sys
 import time
+import threading
 import traceback
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
@@ -123,6 +126,55 @@ MAX_RESULTS = 5         # matching series kept per site
 SERIES_PER_SITE = 1     # series opened per site to count chapters
 STOP_AFTER = 3          # stop searching once this many sites have a match (0 = never)
 NAV_TIMEOUT = 45_000    # ms per page load
+WORKERS = 1             # sites searched at the same time (--workers N)
+
+# Parallel search output: each worker thread collects its site's progress lines in _TL.buf and they are
+# printed together, under that site's header, when the site finishes. While sites run, one live status
+# line (stderr is a terminal) shows what each active site is doing.
+_TL = threading.local()
+_OUT_LOCK = threading.Lock()
+_ACTIVE: dict[str, str] = {}
+_STATUS_ON = False
+
+
+def _status_clear() -> None:
+    if _STATUS_ON:
+        sys.stderr.write("\r\x1b[K")
+
+
+def _status_draw() -> None:
+    if not _STATUS_ON or not _ACTIVE:
+        return
+    try:
+        cols = os.get_terminal_size(sys.stderr.fileno()).columns
+    except OSError:
+        cols = 100
+    txt = "  ..  " + "  |  ".join(f"{d}: {m}" for d, m in _ACTIVE.items())
+    sys.stderr.write("\r\x1b[K" + (txt if len(txt) < cols else txt[:cols - 2] + "…"))
+    sys.stderr.flush()
+
+
+def _emit(text: str) -> None:
+    """Print a block of lines without being cut into by another worker or the status line."""
+    with _OUT_LOCK:
+        _status_clear()
+        print(text, file=sys.stderr, flush=True)
+        _status_draw()
+
+
+def note(msg: str, t0: float | None = None) -> None:
+    """Progress line for the site this thread is searching: kept for its block while sites run in
+    parallel, printed at once otherwise."""
+    buf = getattr(_TL, "buf", None)
+    stamp = f"[{time.time() - t0:3.0f}s] " if t0 else ""
+    if buf is None:
+        print(f"      {stamp}{msg}", file=sys.stderr, flush=True)
+        return
+    buf.append(f"      {stamp}{msg}")
+    with _OUT_LOCK:
+        _ACTIVE[_TL.domain] = msg
+        _status_clear()
+        _status_draw()
 MD_LANG = "en"          # MangaDex: only count chapters translated into this language
 
 # Tried (in this order) when a site has no "search" entry, and by --probe.
@@ -441,7 +493,7 @@ class Dbg:
     def say(self, msg: str) -> None:
         """Progress line, always shown (stderr) and also kept in the debug log."""
         self.log(msg)
-        print(f"      [{time.time() - self.t0:3.0f}s] {msg}", file=sys.stderr, flush=True)
+        note(msg, self.t0)
 
     def expired(self) -> bool:
         return bool(self.deadline) and time.time() > self.deadline
@@ -1420,8 +1472,8 @@ def launch_for_cdp(args):
             else:
                 xp.terminate()
         if env is None:
-            print("      (no Xvfb found: using headless, which Cloudflare often rejects. "
-                  "Arch: sudo pacman -S xorg-server-xvfb)", file=sys.stderr)
+            note("(no Xvfb found: using headless, which Cloudflare often rejects. "
+                 "Arch: sudo pacman -S xorg-server-xvfb)")
             cmd += ["--headless=new", "--window-size=1280,2000",
                     "--user-agent=" + UA.replace("HeadlessChrome", "Chrome")]
     proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
@@ -1479,9 +1531,9 @@ def site_context(pw, ctx, domain: str, args):
     sub.profile = getattr(args, "profile", None) or cfg.get("profile", "~/cf_chrome")
     try:
         proc, url = launch_for_cdp(sub)
-        print(f"      (browser profile: {Path(sub.profile).expanduser()})", file=sys.stderr)
+        note(f"(browser profile: {Path(sub.profile).expanduser()})")
     except SystemExit as e:
-        print(f"      (auto-launch skipped: {e}; using the default browser)", file=sys.stderr)
+        note(f"(auto-launch skipped: {e}; using the default browser)")
         yield ctx
         return
     br = None
@@ -1522,6 +1574,13 @@ def open_browser(pw, args):
     return browser, ctx
 
 
+def _needs_own_chrome(domain: str, args) -> bool:
+    """True when site_context() will start the shared system Chromium (profile ~/cf_chrome) for this site.
+    Only one such browser can use that profile at a time."""
+    return bool(site_cfg(domain).get("launch")) and not (
+        getattr(args, "cdp", None) or getattr(args, "launch", False) or getattr(args, "no_launch", False))
+
+
 def search_all(query: str, sites: list[str] | None = None, *, headed: bool = False,
                debug: bool = False, profile: str | None = None, min_score: float = MIN_SCORE,
                max_results: int = MAX_RESULTS, series_per_site: int = SERIES_PER_SITE,
@@ -1529,10 +1588,13 @@ def search_all(query: str, sites: list[str] | None = None, *, headed: bool = Fal
                stop_after: int = STOP_AFTER, chrome: bool = False,
                cdp: str | None = None, launch: bool = False,
                browser_path: str | None = None, no_launch: bool = False,
-               site_timeout: float = 240) -> list[SiteResult]:
-    """Search every (or the given) supported site; returns one SiteResult per site.
-    Stops early once `stop_after` sites have a match (0 = search them all), so the list can
-    be shorter than the number of sites."""
+               site_timeout: float = 240, workers: int = WORKERS) -> list[SiteResult]:
+    """Search every (or the given) supported site; returns one SiteResult per site searched.
+    `workers` sites are searched at the same time (each worker has its own browser; sites that need the
+    shared Cloudflare Chrome profile take turns). Stops early once `stop_after` sites have a match
+    (0 = search them all), so the list can be shorter than the number of sites; with workers > 1 the
+    sites already running when the limit is hit still finish."""
+    global _STATUS_ON
     args = argparse.Namespace(headed=headed, debug=debug, profile=profile, min_score=min_score,
                               max_results=max_results, series_per_site=series_per_site, links=links,
                               chrome=chrome, cdp=cdp, launch=launch, browser_path=browser_path,
@@ -1542,6 +1604,118 @@ def search_all(query: str, sites: list[str] | None = None, *, headed: bool = Fal
         domains = list(sites)                         # don't substring-match m.fanfox.net back in
     else:
         domains = select_sites(",".join(sites) if sites else None, include_mirrors)
+
+    workers = max(1, int(workers or 1))
+    if workers > 1 and (args.cdp or args.launch or args.profile):
+        # one shared browser / one profile dir cannot be driven from two threads at once
+        print("      (--cdp / --launch / --profile use a single browser: searching one site at a time)",
+              file=sys.stderr)
+        workers = 1
+    workers = min(workers, max(1, len(domains)))
+    if workers == 1:
+        return _search_serial(query, domains, args, stop_after)
+
+    _STATUS_ON = sys.stderr.isatty()
+    lock = threading.Lock()                 # guards pending / results / counters
+    chrome_lock = threading.Lock()          # held while a site runs in the shared ~/cf_chrome browser
+    pending = list(range(len(domains)))     # indexes into domains, in search order
+    results: dict[int, SiteResult] = {}
+    state = {"started": 0, "done": 0, "stopped": False}
+
+    def take():
+        """Next site this worker may start: (index, holds_chrome_lock), None = nothing left,
+        'wait' = only a Chrome-profile site is left and another worker is using it."""
+        with lock:
+            if state["stopped"] or not pending:
+                return None
+            for k, i in enumerate(pending):
+                if _needs_own_chrome(domains[i], args):
+                    if not chrome_lock.acquire(blocking=False):
+                        continue
+                    pending.pop(k)
+                    state["started"] += 1
+                    return i, True
+                pending.pop(k)
+                state["started"] += 1
+                return i, False
+            return "wait"
+
+    def worker():
+        pw_cm = sync_playwright()
+        pw = pw_cm.start()
+        browser = ctx = None
+        try:
+            while True:
+                job = take()
+                if job is None:
+                    return
+                if job == "wait":
+                    time.sleep(0.5)
+                    continue
+                i, held = job
+                d = domains[i]
+                _TL.buf, _TL.domain = [], d
+                with _OUT_LOCK:
+                    _ACTIVE[d] = "starting"
+                    _status_clear()
+                    _status_draw()
+                try:
+                    if not held and ctx is None:            # default browser, opened the first time it is needed
+                        browser, ctx = open_browser(pw, args)
+                    with site_context(pw, ctx, d, args) as sctx:
+                        r = run_site(sctx, d, query, args)
+                except BaseException as e:                  # browser would not start, etc.: report it, go on
+                    if isinstance(e, KeyboardInterrupt):
+                        raise
+                    r = SiteResult(d, site_cfg(d).get("status", "guess"),
+                                   error=f"{type(e).__name__}: {(str(e).splitlines() or [''])[0]}"[:220])
+                finally:
+                    if held:
+                        chrome_lock.release()
+                tail = r.error or (f"{len(r.series)} match(es)"
+                                   + (f", {len(r.series[0].chapters)} chapters" if r.series and r.series[0].fetched else ""))
+                lines, _TL.buf = _TL.buf, None
+                with _OUT_LOCK:
+                    _ACTIVE.pop(d, None)
+                with lock:
+                    state["done"] += 1              # numbered by finishing order, not by search order
+                    _emit("\n".join([f"[{state['done']}/{len(domains)}] {d} ..."] + lines
+                                     + [f"      {tail}  ({r.seconds:.0f}s)"]))
+                    results[i] = r
+                    found = sum(1 for x in results.values() if x.series and not x.error)
+                    if stop_after and found >= stop_after and pending and not state["stopped"]:
+                        state["stopped"] = True
+                        _emit(f"      {found} sites have it - stopping ({len(pending)} not searched; "
+                              f"--stop-after 0 searches all)")
+        finally:
+            try:
+                if browser or ctx:
+                    (browser or ctx).close()
+            except Exception:
+                pass
+            try:
+                pw_cm.stop()
+            except Exception:
+                pass
+
+    threads = [threading.Thread(target=worker, name=f"search-{n + 1}", daemon=True) for n in range(workers)]
+    try:
+        for t in threads:
+            t.start()
+            time.sleep(0.4)                 # stagger the browser start-ups a little
+        while any(t.is_alive() for t in threads):
+            for t in threads:
+                t.join(0.2)
+    finally:
+        with _OUT_LOCK:
+            _status_clear()
+            _STATUS_ON = False
+            _ACTIVE.clear()
+    return [results[i] for i in sorted(results)]
+
+
+def _search_serial(query: str, domains: list[str], args, stop_after: int) -> list[SiteResult]:
+    """One site at a time (the original behaviour)."""
     results = []
     proc = None
     if getattr(args, "launch", False) and not getattr(args, "cdp", None):
@@ -1607,6 +1781,10 @@ def main() -> None:
                     help="don't auto-launch the system Chromium for sites that want it (comix.to)")
     ap.add_argument("--site-timeout", type=float, default=240, metavar="SECS",
                     help="max seconds per site for the chapter list, 0 = no limit (default 240)")
+    ap.add_argument("--workers", type=int, default=WORKERS, metavar="N",
+                    help=f"search N sites at the same time (default {WORKERS}); each worker runs its own "
+                         "browser. Sites that need the shared Cloudflare Chrome profile take turns. "
+                         "Ignored (1) with --cdp / --launch / --profile")
     ap.add_argument("--browser-path", metavar="EXE", help="browser binary for --launch")
     ap.add_argument("--debug", action="store_true")
     ap.add_argument("--probe", action="store_true",
@@ -1648,7 +1826,8 @@ def main() -> None:
                          browser_path=args.browser_path, no_launch=args.no_launch,
                          site_timeout=args.site_timeout, min_score=args.min_score,
                          max_results=args.max_results, series_per_site=args.series_per_site,
-                         include_mirrors=True, links=args.links, stop_after=args.stop_after)
+                         include_mirrors=True, links=args.links, stop_after=args.stop_after,
+                         workers=args.workers)
     print_report(results, query, args)
     if args.urls:
         out = write_urls(results, args.urls, args.urls_site)
