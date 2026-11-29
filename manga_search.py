@@ -334,12 +334,14 @@ SEARCH: dict[str, dict] = {
                      "launch": True},
     "nelomanga.net": {"status": "guess", "host": "www.nelomanga.net",
                       "search": ["/search/story/{q}", "/search?q={q}"],
+                      "story_sep": "_",                          # /search/story/infinite_decryption
                       "chapter_selector": ".chapter-list a",    # rows link to vegetamanga.com
                       "chapters_api": {"url": "/api/manga/{id}/chapters?limit=-1&offset=0",
                                        "chapter_url": "/manga/{slug}/chapter-{num}"},
                       "launch": True},
     "vegetamanga.com": {"status": "working", "host": "www.vegetamanga.com",       # nelomanga's chapter host
                         "search": ["/search/story/{q}", "/search?q={q}"],
+                        "story_sep": "_",                        # /search/story/infinite_decryption ('+' finds nothing)
                         "chapter_selector": ".chapter-list a",
                         "chapters_api": {"url": "/api/manga/{id}/chapters?limit=-1&offset=0",
                                          "chapter_url": "/manga/{slug}/chapter-{num}"},
@@ -386,6 +388,16 @@ DEFAULT_CFG: dict = {"status": "guess"}
 
 def site_cfg(domain: str) -> dict:
     return SEARCH.get(domain, DEFAULT_CFG)
+
+
+def search_url(tpl: str, host: str, cfg: dict, query: str) -> str:
+    """Fill a search template. Normally spaces become '+'; a site with "story_sep" (nelomanga: '_')
+    gets that separator in its /search/story/{q} path instead (the ?q= templates keep '+')."""
+    url = tpl if tpl.startswith("http") else f"https://{host}{tpl}"
+    sep = cfg.get("story_sep")
+    if sep and "/search/story/" in tpl:
+        return url.replace("{q}", quote(sep.join(query.split()), safe=sep))
+    return url.replace("{q}", quote_plus(query))
 
 
 # ---- in-page JavaScript -----------------------------------------------------
@@ -1259,8 +1271,7 @@ def search_browser(ctx, domain: str, cfg: dict, query: str, args, dbg: Dbg) -> t
         host = cfg.get("host", domain)
         cands, used, last_err = [], "", None
         for tpl in cfg.get("search") or GENERIC_SEARCH:
-            url = tpl if tpl.startswith("http") else f"https://{host}{tpl}"
-            url = url.replace("{q}", quote_plus(query))
+            url = search_url(tpl, host, cfg, query)
             try:
                 final, cands, _, _ = search_candidates(page, url, host, cfg, query, args, dbg)
             except Exception as e:
@@ -1371,7 +1382,7 @@ def probe_site(ctx, domain: str, query: str, args) -> None:
     good = []
     print(f"probing {domain} for {query!r}\n")
     for tpl in list(dict.fromkeys((cfg.get("search") or []) + GENERIC_SEARCH)):
-        url = f"https://{host}{tpl}".replace("{q}", quote_plus(query))
+        url = search_url(tpl, host, cfg, query)
         try:
             final, cands, nraw, _ = search_candidates(page, url, host, cfg, query, args, dbg)
             best = f"best: {cands[0].title!r} ({cands[0].score:.2f})" if cands else "no match"

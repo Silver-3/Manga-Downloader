@@ -157,6 +157,7 @@ _MANGAHERE_PAGED = {
 _NATO = {   # manganato.gg / nelomanga.net / vegetamanga.com share one engine (GUESS)
     "title_strip": [r"\s*[-|–—]\s*(?:Manga\s*Nato|Manga\s*Nelo|Nelo\s*Manga|Vegeta\s*Manga).*$"],
     "selector": ".container-chapter-reader img",
+    "eager": True,      # every page <img> is in the DOM at load: stop as soon as all are collected
     # Cloudflare keeps re-challenging Playwright's own Chromium (endless loop), so these sites run in
     # the system Chrome, taken from the profile pool (cf_pool.py) and passed by the auto-click.
     "system_chrome": True,
@@ -210,6 +211,12 @@ SITES = {
     "comix.to": {
         # title looks like "<name> · Ch.1"
         "selector": "img.rpage-page__img",
+        # a "Verify you're human" pop-up (div.wafcap, Cloudflare Turnstile in an iframe) covers the reader
+        # until it is clicked; _cf_blocked() sees it. System Chrome, like the other Cloudflare sites.
+        "system_chrome": True,
+        # the reader draws only the ~5 pages near the viewport (so the DOM count says "5" while the strip
+        # has ~200), and the default step came out at the 200px minimum: use a big fixed step instead
+        "scroll_px": 2500,
     },
     "toonkotsu.com": {
         # Configured from a debug file. Cloudflare: runs in the system Chrome (profile pool); the check is auto-clicked.
@@ -533,7 +540,8 @@ def write_sites_file(path: str | Path = "supported_sites.json") -> Path:
 # Finds the element that actually scrolls (reader container or the window) and
 # scrolls it one tick. Returns progress info.
 JS_SCROLL = r"""
-(fraction) => {
+(arg) => {
+  const [fraction, fixed] = Array.isArray(arg) ? arg : [arg, 0];   // fixed = px per tick (0: use fraction)
   let best = null, bestH = 0;
   for (const el of document.querySelectorAll('*')) {
     const cs = getComputedStyle(el);
@@ -544,10 +552,16 @@ JS_SCROLL = r"""
   }
   const useWin = !best || document.documentElement.scrollHeight >= bestH;
   const sc = useWin ? document.scrollingElement : best;
-  const step = Math.max(200, (useWin ? window.innerHeight : sc.clientHeight) * fraction);
+  const step = fixed || Math.max(200, (useWin ? window.innerHeight : sc.clientHeight) * fraction);
+  // jump instantly: with CSS "scroll-behavior: smooth" every assignment only starts an eased animation
+  // and the next tick re-targets it, so the page crawls ~200px per tick whatever the step is
+  const html = document.documentElement, prevSB = [sc.style.scrollBehavior, html.style.scrollBehavior];
+  sc.style.scrollBehavior = 'auto'; html.style.scrollBehavior = 'auto';
   sc.scrollTop = sc.scrollTop + step;
+  sc.style.scrollBehavior = prevSB[0]; html.style.scrollBehavior = prevSB[1];
   const atBottom = sc.scrollTop + sc.clientHeight >= sc.scrollHeight - 5;
-  return {atBottom, height: sc.scrollHeight, top: sc.scrollTop};
+  const el = useWin ? 'window' : (sc.tagName.toLowerCase() + (sc.className ? '.' + String(sc.className).trim().split(/\s+/).join('.') : ''));
+  return {atBottom, height: sc.scrollHeight, top: sc.scrollTop, client: sc.clientHeight, step, el};
 }
 """
 
@@ -1135,7 +1149,17 @@ def _cf_blocked(page) -> bool:
         t = (page.title() or "").lower()
     except Exception:
         return True   # mid-navigation: the challenge is probably redirecting
-    return t.startswith("just a moment") or "attention required" in t or "checking your browser" in t
+    if t.startswith("just a moment") or "attention required" in t or "checking your browser" in t:
+        return True
+    # a check shown as a pop-up over the real page (comix.to: <div class="wafcap"> with a Cloudflare
+    # Turnstile iframe): the title is already the real one, but nothing loads until it is passed
+    try:
+        return bool(page.evaluate(
+            "() => { const f = document.querySelector('.wafcap__frame, .wafcap iframe');"
+            " if (!f) return false; const r = f.getBoundingClientRect();"
+            " return r.width > 0 && r.height > 0; }"))
+    except Exception:
+        return False
 
 
 def _cf_click_box(page) -> bool:
@@ -1189,6 +1213,50 @@ def wait_for_cloudflare(page, headed: bool = False) -> None:
     page.wait_for_timeout(1500)   # let the real page settle after the redirect
 
 
+def settle_page(page, quiet: float = 2.5, limit: float = 25.0) -> bool:
+    """Wait until the page stops navigating: its URL unchanged and loaded for `quiet` seconds.
+    Some sites redirect after the first load (nelomanga.net -> vegetamanga.com, or a reload right
+    after a Cloudflare check), which destroys the page's JS context in the middle of a read."""
+    t0 = last_change = time.time()
+    last = None
+    while time.time() - t0 < limit:
+        try:
+            cur = page.url
+            page.wait_for_load_state("domcontentloaded", timeout=5000)
+        except Exception:
+            cur = None
+        if cur != last:
+            last, last_change = cur, time.time()
+        elif cur and time.time() - last_change >= quiet:
+            return True
+        page.wait_for_timeout(300)
+    return False
+
+
+def _nav_error(e: Exception) -> bool:
+    m = str(e)
+    return "context was destroyed" in m or "most likely because of a navigation" in m \
+        or "Target closed" in m and "navigat" in m
+
+
+def make_nav_safe(page) -> None:
+    """page.evaluate / page.title retry after the page navigated under them (waits for it to settle)."""
+    orig_eval, orig_title = page.evaluate, page.title
+
+    def retry(fn):
+        def wrapper(*a, **k):
+            for _ in range(8):
+                try:
+                    return fn(*a, **k)
+                except Exception as e:
+                    if not _nav_error(e):
+                        raise
+                    settle_page(page, quiet=1.5, limit=20)
+            return fn(*a, **k)
+        return wrapper
+    page.evaluate, page.title = retry(orig_eval), retry(orig_title)
+
+
 # ---- main download ----------------------------------------------------------
 def download_chapter(url: str, out_dir: str | Path = ".", headed: bool = False,
                      debug: bool = False, profile=None) -> Path:
@@ -1221,6 +1289,12 @@ def _download_chapter(url: str, out_dir, headed: bool, debug: bool, holder: dict
     out_dir.mkdir(parents=True, exist_ok=True)
 
     net_images: dict[str, tuple[str, bytes]] = {}  # fallback: sniffed responses
+
+    t_begin = time.time()
+
+    def stage(msg: str) -> None:
+        if debug:
+            print(f"[stage {time.time() - t_begin:5.1f}s] {msg}", file=sys.stderr, flush=True)
 
     with sync_playwright() as pw:
         lease = None
@@ -1259,9 +1333,19 @@ def _download_chapter(url: str, out_dir, headed: bool, debug: bool, holder: dict
                 pass
 
         page.on("response", on_response)
+        stage("browser ready, opening the chapter")
+        make_nav_safe(page)
         page.goto(url, wait_until="domcontentloaded", timeout=60_000)
         page.wait_for_timeout(2000)
+        stage("page opened")
         wait_for_cloudflare(page, headed)
+        stage("cloudflare check passed")
+        ok_settled = settle_page(page)    # a redirect / reload after the check must finish first
+        wait_for_cloudflare(page, headed) # ... and it may land on another check (other host)
+        stage(f"page settled={ok_settled} at {page.url}")
+        now = urlparse(page.url)
+        if now.netloc and now.netloc != parts.netloc:      # redirected to another host: its images
+            referer = f"{now.scheme}://{now.netloc}/"      # want that host as Referer
 
         raw_title = (page.evaluate(cfg["title_js"]) if cfg.get("title_js") else None) \
             or page.title()
@@ -1278,7 +1362,7 @@ def _download_chapter(url: str, out_dir, headed: bool, debug: bool, holder: dict
                 data = base64.b64decode(item["b64"])
             elif item["src"]:  # in-page read blocked (CORS): download with the referer
                 try:
-                    r = ctx.request.get(item["src"], headers={"Referer": referer})
+                    r = ctx.request.get(item["src"], headers={"Referer": referer}, timeout=20_000)
                     if r.ok:
                         data = r.body()
                         ct = r.headers.get("content-type", "")
@@ -1347,8 +1431,10 @@ def _download_chapter(url: str, out_dir, headed: bool, debug: bool, holder: dict
             if not expected:           # DOM count; may grow as lazy pages appear, so not trusted
                 expected = (page.evaluate("s => s ? document.querySelectorAll(s).length : 0",
                                           selector) or None)
+            stage(f"expected={expected} trusted={trusted} selector={selector!r}")
             close_popups()
             harvest()  # whatever is rendered before we move
+            stage(f"first harvest: {len(pages)} page(s)")
             stale = 0
             start = time.time()
             while time.time() - start < MAX_SECONDS:
@@ -1370,7 +1456,7 @@ def _download_chapter(url: str, out_dir, headed: bool, debug: bool, holder: dict
                 else:
                     state = page.evaluate(JS_SWIPER_NEXT)  # paged reader: flip a slide
                 if state is None:                          # strip reader: scroll instead
-                    state = page.evaluate(JS_SCROLL, SCROLL_FRACTION)
+                    state = page.evaluate(JS_SCROLL, [SCROLL_FRACTION, cfg.get("scroll_px", 0)])
                     wait_js = JS_VIEWPORT_LOADED
                 else:
                     wait_js = JS_ACTIVE_LOADED
@@ -1388,6 +1474,9 @@ def _download_chapter(url: str, out_dir, headed: bool, debug: bool, holder: dict
                         expected, trusted = v, True
                 if trusted and len(pages) >= expected:
                     break
+                if debug and steps == 1 and state.get("el"):
+                    print(f"[scroller] {state['el']}  clientHeight={state['client']}  step={state['step']:.0f}px",
+                          file=sys.stderr, flush=True)
                 if debug and (found_new or state["atBottom"] or steps <= 3 or steps % 10 == 0):
                     print(f"step {steps}: {state['top']:.0f}/{state['height']} pages={len(pages)}"
                           + (f"/{expected}" if expected else ""), file=sys.stderr)
