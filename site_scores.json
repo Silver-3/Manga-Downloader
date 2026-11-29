@@ -59,6 +59,18 @@
     "tested": "2026-11-28 22:20",
     "tried": 10
   },
+  "drakecomic.net": {
+    "error": "",
+    "jobs": 3,
+    "ok": 10,
+    "pages": 103,
+    "query": "red storm",
+    "score": 181.6,
+    "seconds": 34.0,
+    "series": "Red Storm",
+    "tested": "2026-11-29 11:16",
+    "tried": 10
+  },
   "en-thunderscans.com": {
     "error": "",
     "jobs": 3,
@@ -179,6 +191,30 @@
     "tested": "2026-11-28 22:49",
     "tried": 10
   },
+  "manganato.gg": {
+    "error": "",
+    "jobs": 3,
+    "ok": 10,
+    "pages": 1515,
+    "query": "infinite decryption",
+    "score": 1638.2,
+    "seconds": 55.5,
+    "series": "INFINITE DECRYPTION:THE STRONGEST LEVEL 0",
+    "tested": "2026-11-29 11:17",
+    "tried": 10
+  },
+  "mangapill.com": {
+    "error": "",
+    "jobs": 3,
+    "ok": 10,
+    "pages": 321,
+    "query": "tokage (hontou wa shinryuu)",
+    "score": 137.4,
+    "seconds": 140.2,
+    "series": "Tokage (Hontou wa Shinryuu) wo Shoukan shita Seijuutsukai, Ryuu no Senaka de Kaitaku Life ",
+    "tested": "2026-11-29 11:22",
+    "tried": 10
+  },
   "mangaplus.shueisha.co.jp": {
     "error": "ch 4: RuntimeError: No pages found. Re-run with --debug and send debug/debug_mangaplus.shueisha.co.jp.txt / .png / .html (Cloudflare challenge? different reader layou; ch 1196: RuntimeError: No pages found. Re-run with --debug and send debug/debug_mangaplus.shueisha.co.jp.txt / .png / .html (Cloudflare challenge? different reader layou",
     "jobs": 3,
@@ -190,6 +226,18 @@
     "series": "One Piece",
     "tested": "2026-11-28 22:56",
     "tried": 8
+  },
+  "mangatoon.mobi": {
+    "error": "",
+    "jobs": 3,
+    "ok": 10,
+    "pages": 322,
+    "query": "demon, don't kiss me",
+    "score": 472.3,
+    "seconds": 40.9,
+    "series": "Demon, Don't Kiss Me",
+    "tested": "2026-11-29 11:25",
+    "tried": 10
   },
   "mgeko.cc": {
     "error": "",
@@ -203,6 +251,18 @@
     "tested": "2026-11-28 22:56",
     "tried": 10
   },
+  "nelomanga.net": {
+    "error": "ch 2: then later runs reuse the cleared session.; ch 3: then later runs reuse the cleared session.; ch 6: then later runs reuse the cleared session.",
+    "jobs": 3,
+    "ok": 6,
+    "pages": 869,
+    "query": "infinite decryption",
+    "score": 390.6,
+    "seconds": 80.1,
+    "series": "INFINITE DECRYPTION:THE STRONGEST LEVEL 0",
+    "tested": "2026-11-29 11:18",
+    "tried": 10
+  },
   "toonkotsu.com": {
     "error": "ch 1: then later runs with  --profile cf_profile  reuse the cleared session.; ch 2: skipped (first batch all failed); ch 3: skipped (first batch all failed)",
     "jobs": 1,
@@ -213,6 +273,18 @@
     "seconds": 32.6,
     "series": "Stop! I'm Falling for You!",
     "tested": "2026-11-28 22:57",
+    "tried": 10
+  },
+  "vegetamanga.com": {
+    "error": "ch 2: then later runs reuse the cleared session.; ch 3: then later runs reuse the cleared session.; ch 6: then later runs reuse the cleared session.",
+    "jobs": 3,
+    "ok": 5,
+    "pages": 758,
+    "query": "infinite decryption",
+    "score": 312.8,
+    "seconds": 72.7,
+    "series": "INFINITE DECRYPTION:THE STRONGEST LEVEL 0",
+    "tested": "2026-11-29 11:20",
     "tried": 10
   },
   "webtoons.com": {
