@@ -5,3 +5,4 @@ profiles/
 venv/
 *.env
 *.txt
+latest_chapters.json
