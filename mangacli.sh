@@ -7,7 +7,7 @@
 #
 # Flow: ask for a name -> manga_search.py finds up to 5 sources (best speed score first, see test_sites.py)
 #       -> tick up to 3 sources to download from -> pick the site the series info (ComicInfo.xml) comes from
-#       -> tick chapters (all are ticked to start) -> manga_dl.py downloads them with a live progress list.
+#       -> tick chapters (all are ticked to start; the "Custom" row at the top takes ranges like 1-3,5,6,7-10) -> manga_dl.py downloads them with a live progress list.
 #
 # Downloading: every chosen site gets its own pool of JOBS parallel downloads (default 3), so 3 sites = 9 at once.
 # The chapters sit on one shared board (the union of what the chosen sites have, so 105 if one site stops at 103
@@ -615,6 +615,59 @@ TOTAL=${#CH_NUM[@]}
 
 # ---- 4. pick chapters --------------------------------------------------------
 SEL=()
+# "Custom" row / c key: type chapters like  1-3,5,6,7-10  (or "all"). Replaces the current ticks.
+# A range takes every chapter numbered inside it (7-10 also takes 7.5); a single number takes that chapter.
+RANGE_MSG=""
+apply_range_input() {
+  local spec k v i n=0 t
+  local -a pick=() bad=() miss=()
+  RANGE_MSG=""
+  frame_erase; printf '\e[?25h\e[?7h'
+  read -e -r -p "Chapters (e.g. 1-3,5,6,7-10 | all | blank = cancel): " spec || spec=""
+  printf '\e[?25l\e[?7l'; LINES_SHOWN=0
+  spec="${spec#"${spec%%[![:space:]]*}"}"; spec="${spec%"${spec##*[![:space:]]}"}"
+  [[ -n $spec ]] || return 0
+  if [[ ${spec,,} == all ]]; then
+    for ((i = 0; i < TOTAL; i++)); do SEL[i]=1; done
+    RANGE_MSG="All $TOTAL chapters ticked."; return 0
+  fi
+  for ((i = 0; i < TOTAL; i++)); do pick[i]=0; done
+  while read -r k v; do
+    case $k in
+      I) pick[v]=1 ;;
+      E) bad+=("$v") ;;
+      M) miss+=("$v") ;;
+    esac
+  done < <(printf '%s\n' "${CH_NUM[@]}" | awk -v spec="$spec" '
+    function isnum(x) { return x ~ /^[0-9]+(\.[0-9]+)?$/ }
+    BEGIN { gsub(/[[:space:]]/, "", spec); nt = split(spec, tok, /[,;]/) }
+    { num[NR - 1] = isnum($1) ? $1 + 0 : -1; N = NR }
+    END {
+      for (k = 1; k <= nt; k++) {
+        t = tok[k]; if (t == "") continue
+        if (isnum(t)) { lo = hi = t + 0 }
+        else if (split(t, r, "-") == 2 && isnum(r[1]) && isnum(r[2])) {
+          lo = r[1] + 0; hi = r[2] + 0
+          if (lo > hi) { x = lo; lo = hi; hi = x }
+        } else { print "E " t; continue }
+        c = 0
+        for (i = 0; i < N; i++) if (num[i] >= lo && num[i] <= hi) { print "I " i; c++ }
+        if (!c) print "M " t
+      }
+    }')
+  if (( ${#bad[@]} )); then
+    RANGE_MSG="Can't read: ${bad[*]}  (use e.g. 1-3,5,6,7-10) - selection unchanged."; return 0
+  fi
+  for ((i = 0; i < TOTAL; i++)); do (( pick[i] )) && n=$((n + 1)); done
+  if (( n == 0 )); then
+    RANGE_MSG="No chapters match: ${miss[*]} - selection unchanged."; return 0
+  fi
+  for ((i = 0; i < TOTAL; i++)); do SEL[i]=${pick[i]}; done
+  RANGE_MSG="Ticked $n chapter(s)."
+  (( ${#miss[@]} )) && RANGE_MSG+="  Not found: ${miss[*]}"
+  return 0
+}
+
 pick_chapters() {
   local cur=0 top=0 view i mark msg="" cnt
   for ((i = 0; i < TOTAL; i++)); do SEL[i]=1; done      # everything ticked: Enter = download all
@@ -623,14 +676,16 @@ pick_chapters() {
   while :; do
     if ! read -t 0; then        # keys still queued (a held arrow): handle them first, draw once at the end
       frame_start
-      view=$((ROWS - 9)); (( view < 3 )) && view=3; (( view > TOTAL )) && view=TOTAL
-      (( cur < top )) && top=$cur
+      view=$((ROWS - 10)); (( view < 3 )) && view=3; (( view > TOTAL )) && view=TOTAL
+      (( cur >= 0 && cur < top )) && top=$cur
       (( cur >= top + view )) && top=$((cur - view + 1))
       cnt=0; for ((i = 0; i < TOTAL; i++)); do (( SEL[i] )) && cnt=$((cnt + 1)); done
       emit ""
       fitv "$SERIES_TITLE" $((COLS - 20)); emit "${BOLD}${FITV}${RST}"
       fitv "$SITES_LABEL" $((COLS - 40)); emit "${CYN}$cnt of $TOTAL chapters selected${RST} ${DIM}from ${FITV}${RST}"
       emit ""
+      if (( cur == -1 )); then emit " ${REV}>${RST} ${REV}Custom: type chapters (e.g. 1-3,5,6,7-10) - press enter${RST}"
+      else emit "   ${CYN}Custom: type chapters (e.g. 1-3,5,6,7-10)${RST}"; fi
       for ((i = top; i < top + view; i++)); do
         (( SEL[i] )) && mark="${GRN}[x]${RST}" || mark="[ ]"
         padv "${CH_NUM[i]}"; fitv "${CH_SHORT[i]}" $((COLS - 24))
@@ -638,28 +693,37 @@ pick_chapters() {
         else emit "   $mark Chapter ${PADV}  ${DIM}${FITV}${RST}"; fi
       done
       emit "${DIM}  showing $((top + 1))-$((top + view)) of $TOTAL${RST}"
-      emit "${DIM}up/down move · space tick/untick · a all/none · enter download · q quit${RST}"
+      emit "${DIM}up/down move · space tick/untick · a all/none · c custom range · enter download · q quit${RST}"
       emit "${YEL}${msg}${RST}"
       frame_flush
     fi
     msg=""
     read_key
     case $KEY in
-      $'\e[A'|$'\eOA'|k) (( cur > 0 )) && cur=$((cur - 1)) ;;
+      $'\e[A'|$'\eOA'|k) (( cur > -1 )) && cur=$((cur - 1)) ;;
       $'\e[B'|$'\eOB'|j) (( cur < TOTAL - 1 )) && cur=$((cur + 1)) ;;
       $'\e[5~') cur=$((cur - view)); (( cur < 0 )) && cur=0 ;;
       $'\e[6~') cur=$((cur + view)); (( cur > TOTAL - 1 )) && cur=$((TOTAL - 1)) ;;
       $'\e[H'|$'\e[1~'|g) cur=0 ;;
       $'\e[F'|$'\e[4~'|G) cur=$((TOTAL - 1)) ;;
-      ' ') SEL[cur]=$(( 1 - SEL[cur] ))
-           (( cur < TOTAL - 1 )) && cur=$((cur + 1)) ;;
+      c|C) apply_range_input; msg=$RANGE_MSG ;;
+      ' ') if (( cur < 0 )); then apply_range_input; msg=$RANGE_MSG
+           else SEL[cur]=$(( 1 - SEL[cur] ))
+                (( cur < TOTAL - 1 )) && cur=$((cur + 1)); fi ;;
       a|A) cnt=0; for ((i = 0; i < TOTAL; i++)); do (( SEL[i] )) && cnt=$((cnt + 1)); done
            if (( cnt == TOTAL )); then for ((i = 0; i < TOTAL; i++)); do SEL[i]=0; done
            else for ((i = 0; i < TOTAL; i++)); do SEL[i]=1; done; fi ;;
-      '') cnt=0; for ((i = 0; i < TOTAL; i++)); do (( SEL[i] )) && cnt=$((cnt + 1)); done
-          if (( cnt > 0 )); then break; else msg="Nothing selected - tick at least one chapter."; fi ;;
+      '') if (( cur < 0 )); then apply_range_input; msg=$RANGE_MSG
+          else
+            cnt=0; for ((i = 0; i < TOTAL; i++)); do (( SEL[i] )) && cnt=$((cnt + 1)); done
+            if (( cnt > 0 )); then break; else msg="Nothing selected - tick at least one chapter."; fi
+          fi ;;
       q|$'\e') frame_erase; printf '\e[?25h\e[?7h'; exit 0 ;;
     esac
+    if (( cur < 0 )) && [[ $RANGE_MSG == Ticked* || $RANGE_MSG == All* ]]; then   # after typing a range, jump to the first ticked chapter
+      for ((i = 0; i < TOTAL; i++)); do (( SEL[i] )) && { cur=$i; break; }; done
+      RANGE_MSG=""
+    fi
   done
   frame_erase
   printf '\e[?25h\e[?7h'
