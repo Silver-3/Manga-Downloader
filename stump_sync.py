@@ -18,7 +18,7 @@ SUBCOMMANDS
     perms     --url URL                        ping the permissions service on the library host (stump_perms_server.py);
                                                the token, if any, is read from STUMP_PERMS_TOKEN
 
-    notify    --title T --new LABEL [LABEL ...] [--webhook URL] [--name Mangarr] [--no-cover]
+    notify    --title T --new LABEL [LABEL ...] [--webhook URL] [--name Stump] [--no-cover]
                                                post a "Files updated/added" embed to a Discord webhook, with the
                                                cover fetched from MangaDex when a title match is found
 
@@ -150,7 +150,7 @@ def mangadex_cover(title: str) -> str:
     qs = [("title", title), ("limit", "5"), ("includes[]", "cover_art")]
     qs += [("contentRating[]", r) for r in ("safe", "suggestive", "erotica", "pornographic")]
     req = urllib.request.Request("https://api.mangadex.org/manga?" + urllib.parse.urlencode(qs),
-                                 headers={"User-Agent": "Mangarr/1.0"})
+                                 headers={"User-Agent": "Stump/1.0"})
     with urllib.request.urlopen(req, timeout=20) as resp:
         results = json.loads(resp.read()).get("data", [])
     want = _norm(title)
@@ -198,7 +198,7 @@ def cmd_notify(a) -> int:
         payload["avatar_url"] = os.environ["DISCORD_AVATAR_URL"]
     req = urllib.request.Request(hook, method="POST", data=json.dumps(payload).encode(),
                                  headers={"Content-Type": "application/json",
-                                          "User-Agent": "Mangarr/1.0"})   # default Python UA gets 403'd
+                                          "User-Agent": "Stump/1.0"})   # default Python UA gets 403'd
     try:
         urllib.request.urlopen(req, timeout=20).read()
         print(f"Discord: notified ({len(a.new)} new)")
@@ -230,7 +230,7 @@ def main() -> None:
     p.add_argument("--title", required=True)
     p.add_argument("--new", nargs="+", required=True, help="labels, e.g. 'Chapter 058' 'Chapter 059' or 'Volume 01'")
     p.add_argument("--webhook", default="")
-    p.add_argument("--name", default="Mangarr")
+    p.add_argument("--name", default="Stump")
     p.add_argument("--no-cover", action="store_true")
     p.set_defaults(fn=cmd_notify)
     a = ap.parse_args()
