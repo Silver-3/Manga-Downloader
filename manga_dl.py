@@ -941,16 +941,17 @@ def load_series_info(path: str | Path) -> dict:
 
 
 def comicinfo_xml(info: dict, number: str | None = None, series: str = "",
-                  long_strip: bool = False, volume: str = "") -> bytes:
+                  long_strip: bool = False, volume: str = "", site: str = "") -> bytes:
     """ComicInfo.xml bytes for one chapter. `info` keys: name, genres (list), description,
-    authors (list), artists (list), year. Empty values are left out."""
+    authors (list), artists (list), year. Empty values are left out. `site` = the site this
+    chapter was downloaded from; it wins over info["site"] (where the series info came from)."""
     def clean(t) -> str:
         return re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", str(t or "")).strip()
 
     genres = [clean(g) for g in info.get("genres") or [] if clean(g)]
     year = clean(info.get("year"))
     summary = clean(info.get("description"))
-    site = clean(info.get("site"))                 # the site the series info was read from
+    site = clean(site) or clean(info.get("site"))  # download site, else the site the series info came from
     if site:
         summary = f"{summary}\n\nsource: {site}" if summary else f"source: {site}"
     root = ET.Element("ComicInfo", {"xmlns:xsd": "http://www.w3.org/2001/XMLSchema",
@@ -974,7 +975,7 @@ def comicinfo_xml(info: dict, number: str | None = None, series: str = "",
 
 
 def add_comicinfo(cbz_path: str | Path, info: dict, number: str | None = None,
-                  long_strip: bool = False) -> bool:
+                  long_strip: bool = False, site: str = "") -> bool:
     """Put a ComicInfo.xml into an existing .cbz (replacing an old one). The chapter number comes
     from `number`, else from the file name ('Chapter 012.5.cbz'); 'Volume 03.cbz' sets <Volume>
     instead. The series comes from info["name"]. False if there is no info."""
@@ -985,7 +986,7 @@ def add_comicinfo(cbz_path: str | Path, info: dict, number: str | None = None,
     is_volume = bool(m) and m["kind"].lower() == "volume"
     series = "" if m else cbz_path.stem        # the file name has no series name any more
     xml = comicinfo_xml(info, number or ("" if (is_volume or not m) else m["num"]), series, long_strip,
-                        volume=m["num"] if is_volume else "")
+                        volume=m["num"] if is_volume else "", site=site)
     _put_comicinfo(cbz_path, xml)
     return True
 
@@ -1677,8 +1678,9 @@ def main() -> None:
                     print(f"ComicInfo.xml not cloned: {e}", file=sys.stderr)
             elif info:
                 try:
-                    if add_comicinfo(cbz, info, args.number if len(urls) == 1 else None, strip):
-                        print(f"ComicInfo.xml added to {Path(cbz).name}")
+                    if add_comicinfo(cbz, info, args.number if len(urls) == 1 else None, strip,
+                                     _host(url)):
+                        print(f"ComicInfo.xml added to {Path(cbz).name} (source: {_host(url)})")
                 except Exception as e:      # the chapter itself is fine; only the info is missing
                     print(f"ComicInfo.xml not added: {e}", file=sys.stderr)
         except Exception:
